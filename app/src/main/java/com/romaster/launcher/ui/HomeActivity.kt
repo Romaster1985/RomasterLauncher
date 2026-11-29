@@ -938,6 +938,18 @@ class HomeActivity : AppCompatActivity() {
         Toast.makeText(this, "Al fondo", Toast.LENGTH_SHORT).show()
     }
 
+    /** Pre-scaled icon from [IconCache] at the pixel size used on screen. */
+    private fun scaledAppIcon(app: AppInfo, sizePx: Int): android.graphics.drawable.Drawable? {
+        if (sizePx <= 0) return app.icon
+        return try {
+            val cache = (application as? RomasterApp)?.iconCache
+            val key = "app:${app.packageName}/${app.activityName}"
+            cache?.getScaled(key, app.icon, sizePx) ?: app.icon
+        } catch (_: Exception) {
+            app.icon
+        }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun createDesktopIconView(app: AppInfo, item: HomeItem): View {
         val density = resources.displayMetrics.density
@@ -957,7 +969,7 @@ class HomeActivity : AppCompatActivity() {
         val image = ImageView(this).apply {
             layoutParams = LinearLayout.LayoutParams(iconSize, iconSize)
             scaleType = ImageView.ScaleType.FIT_CENTER
-            setImageDrawable(safeIcon(app.icon))
+            setImageDrawable(scaledAppIcon(app, iconSize) ?: safeIcon(app.icon))
             elevation = 2 * density
         }
         val label = TextView(this).apply {
@@ -1031,7 +1043,7 @@ class HomeActivity : AppCompatActivity() {
                             if (isOverviewMode) {
                                 exitOverviewMode()
                             } else if (!suppressIconClick && !pageSwipeActive) {
-                                launchApp(app)
+                                launchAppAnimated(app, view)
                             }
                         }
                         else -> resetElevation(view)
@@ -1075,9 +1087,15 @@ class HomeActivity : AppCompatActivity() {
         val density = resources.displayMetrics.density
         val size = if (drawerIconPx > 0) drawerIconPx else (52 * density).toInt()
         drawerAdapter = AppIconAdapter(
-            onClick = { app ->
-                launchApp(app)
-                closeDrawerAnimated()
+            onClick = { app, view ->
+                // 1) Icon anim while drawer still open
+                // 2) Close drawer
+                // 3) Launch app after the panel is gone
+                runIconClickAnim(view) {
+                    closeDrawerAnimated {
+                        launchApp(app)
+                    }
+                }
             },
             onLongPressArmed = { app, view -> showDrawerAppOptions(app, view) },
             onStartDrag = { app, view, ev ->
@@ -1092,7 +1110,7 @@ class HomeActivity : AppCompatActivity() {
                 submitDrawerApps(allApps)
                 Toast.makeText(this, "Oculta: ${app.label}", Toast.LENGTH_SHORT).show()
             },
-            onGroupClick = { groupId -> openDrawerGroup(groupId) },
+            onGroupClick = { groupId, view -> runIconClickAnim(view) { openDrawerGroup(groupId) } },
             iconSizePx = size,
             columns = 4
         )
@@ -1108,6 +1126,18 @@ class HomeActivity : AppCompatActivity() {
         binding.appsGrid.isVerticalScrollBarEnabled = false
         binding.appsGrid.overScrollMode = View.OVER_SCROLL_NEVER
         binding.appsGrid.clipToPadding = false
+        // Drawer scroll smoothness (Nova-style recycled pool)
+        binding.appsGrid.setHasFixedSize(true)
+        binding.appsGrid.setItemViewCacheSize(28)
+        binding.appsGrid.recycledViewPool.setMaxRecycledViews(0, 48) // app icon rows
+        binding.appsGrid.recycledViewPool.setMaxRecycledViews(1, 12) // letter headers
+        binding.appsGrid.isNestedScrollingEnabled = true
+        try {
+            (binding.appsGrid.layoutManager as? GridLayoutManager)?.apply {
+                isItemPrefetchEnabled = true
+                initialPrefetchItemCount = 12
+            }
+        } catch (_: Exception) {}
         // Extra bottom padding so last row is above gesture/nav bar (fixes dead taps at end of list)
         applyDrawerGridInsets()
         setupDrawerScrollIndicator()
@@ -1396,12 +1426,40 @@ class HomeActivity : AppCompatActivity() {
         binding.appsGrid.post { updateDrawerScrollThumb() }
     }
 
-    private fun closeDrawerAnimated() {
+    /** Hide IME and reset drawer search so it never sticks after close/launch. */
+    private fun clearDrawerSearchAndKeyboard() {
+        try {
+            val imm = getSystemService(INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
+            val token = try { binding.searchApps.windowToken } catch (_: Exception) { currentFocus?.windowToken }
+            if (token != null) {
+                imm?.hideSoftInputFromWindow(token, 0)
+            }
+            imm?.hideSoftInputFromWindow(window.decorView.windowToken, 0)
+        } catch (_: Exception) {}
+        try {
+            binding.searchApps.clearFocus()
+            if (!binding.searchApps.text.isNullOrEmpty()) {
+                binding.searchApps.setText("")
+            }
+            // Ensure full list is restored when search is cleared programmatically
+            if (::drawerAdapter.isInitialized && allApps.isNotEmpty()) {
+                submitDrawerApps(allApps)
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun closeDrawerAnimated(onClosed: (() -> Unit)? = null) {
         // Keep isDrawerOpen true until the panel is gone so desktop icons cannot
         // arm long-press under the closing finger (haptic + dead first tap).
         suppressEmptyLongPress = true
         suppressIconInteractions = true
         dismissCurrentPopup()
+        clearDrawerSearchAndKeyboard()
+        // Already closed — run callback immediately
+        if (!isDrawerOpen && binding.drawerPanel.visibility != View.VISIBLE) {
+            onClosed?.invoke()
+            return
+        }
         val h = drawerHeight()
         binding.drawerPanel.animate().cancel()
         binding.drawerPanel.animate()
@@ -1419,6 +1477,7 @@ class HomeActivity : AppCompatActivity() {
                 applyDrawerButtonVisibility()
                 drawerGestureActive = false
                 releaseIconInteractionBlock(120)
+                onClosed?.invoke()
             }
             .start()
     }
@@ -2547,7 +2606,7 @@ class HomeActivity : AppCompatActivity() {
         return ImageView(this).apply {
             layoutParams = FrameLayout.LayoutParams(size, size)
             scaleType = ImageView.ScaleType.FIT_CENTER
-            setImageDrawable(safeIcon(app.icon))
+            setImageDrawable(scaledAppIcon(app, size) ?: safeIcon(app.icon))
             scaleX = 1f
             scaleY = 1f
             elevation = 28f
@@ -3118,14 +3177,14 @@ class HomeActivity : AppCompatActivity() {
                 minimumWidth = iconPx
                 minimumHeight = iconPx
                 scaleType = ImageView.ScaleType.FIT_CENTER
-                setImageDrawable(safeIcon(app.icon))
+                setImageDrawable(scaledAppIcon(app, iconPx) ?: safeIcon(app.icon))
                 // Avoid residual scale from previous page animation
                 scaleX = 1f
                 scaleY = 1f
                 alpha = 1f
                 tag = item.id
                 setOnClickListener {
-                    if (draggingApp == null) launchApp(app)
+                    if (draggingApp == null) launchAppAnimated(app, this)
                 }
                 // Long-press drag out of dock → desktop
                 setOnTouchListener(dockIconTouchListener(app, item, this))
@@ -3222,12 +3281,11 @@ class HomeActivity : AppCompatActivity() {
                         armed && currentPopup != null -> {
                             // Keep menu open
                         }
-                        // Simple tap → open app
+                        // Simple tap → open app (with icon anim)
                         ev.actionMasked == MotionEvent.ACTION_UP &&
                             !armed && !started && !canceled && dist < touchSlop * 2 &&
                             draggingApp == null -> {
-                            resetElevation(v)
-                            launchApp(app)
+                            launchAppAnimated(app, v)
                         }
                         else -> resetElevation(v)
                     }
@@ -8809,6 +8867,152 @@ class HomeActivity : AppCompatActivity() {
         }
     }
 
+    private var iconClickAnimRunning = false
+
+    /**
+     * Shared icon-tap animation used for app launch AND folder open.
+     * Runs [onEnd] when finished (or immediately if anim disabled / blocked).
+     */
+    private fun runIconClickAnim(view: View?, onEnd: () -> Unit) {
+        val mode = try { prefs.iconClickAnim } catch (_: Exception) { "none" }
+        if (mode == "none" || view == null || iconClickAnimRunning) {
+            onEnd()
+            return
+        }
+        if (draggingApp != null || isOverviewMode || dualTransitionActive) {
+            onEnd()
+            return
+        }
+        // Ensure we have a measurable size for pivot
+        if (view.width <= 0 || view.height <= 0) {
+            view.post { runIconClickAnim(view, onEnd) }
+            return
+        }
+        iconClickAnimRunning = true
+        try { view.animate().cancel() } catch (_: Exception) {}
+        val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+        val reset = {
+            try {
+                view.animate().cancel()
+                view.scaleX = 1f
+                view.scaleY = 1f
+                view.alpha = 1f
+                view.rotation = 0f
+                view.rotationY = 0f
+                view.translationZ = 0f
+            } catch (_: Exception) {}
+            iconClickAnimRunning = false
+        }
+        val end = {
+            if (finished.compareAndSet(false, true)) {
+                reset()
+                onEnd()
+            }
+        }
+        // Safety: never leave the flag stuck if animator is cancelled by detach
+        view.postDelayed({ end() }, 1200L)
+        try {
+            when (mode) {
+                "bounce" -> {
+                    view.scaleX = 1.22f
+                    view.scaleY = 1.22f
+                    view.alpha = 1f
+                    view.animate()
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .setDuration(720)
+                        .setInterpolator(android.view.animation.BounceInterpolator())
+                        .withEndAction { end() }
+                        .start()
+                }
+                "zoom" -> {
+                    view.pivotX = view.width / 2f
+                    view.pivotY = view.height / 2f
+                    view.animate()
+                        .scaleX(2.6f)
+                        .scaleY(2.6f)
+                        .alpha(0f)
+                        .setDuration(280)
+                        .setInterpolator(android.view.animation.AccelerateInterpolator())
+                        .withEndAction { end() }
+                        .start()
+                }
+                "squash" -> {
+                    view.animate()
+                        .scaleX(1.35f)
+                        .scaleY(0.70f)
+                        .setDuration(90)
+                        .withEndAction {
+                            view.animate()
+                                .scaleX(0.85f)
+                                .scaleY(1.20f)
+                                .setDuration(110)
+                                .withEndAction {
+                                    view.animate()
+                                        .scaleX(1f)
+                                        .scaleY(1f)
+                                        .setDuration(520)
+                                        .setInterpolator(android.view.animation.BounceInterpolator())
+                                        .withEndAction { end() }
+                                        .start()
+                                }
+                                .start()
+                        }
+                        .start()
+                }
+                "spin" -> {
+                    view.pivotX = view.width / 2f
+                    view.pivotY = view.height / 2f
+                    view.animate()
+                        .rotation(360f)
+                        .scaleX(1.35f)
+                        .scaleY(1.35f)
+                        .setDuration(180)
+                        .setInterpolator(OvershootInterpolator(1.2f))
+                        .withEndAction {
+                            view.animate()
+                                .scaleX(0.15f)
+                                .scaleY(0.15f)
+                                .alpha(0f)
+                                .setDuration(160)
+                                .setInterpolator(android.view.animation.AccelerateInterpolator())
+                                .withEndAction { end() }
+                                .start()
+                        }
+                        .start()
+                }
+                else -> end()
+            }
+        } catch (_: Exception) {
+            reset()
+            onEnd()
+        }
+    }
+
+    private fun launchAppAnimated(app: AppInfo, view: View?) {
+        runIconClickAnim(view) { launchApp(app) }
+    }
+
+    /**
+     * Launch from a folder cell.
+     * Desktop folders: anim → close folder → launch.
+     * Drawer groups: anim → close folder → close drawer (clear search/IME) → launch.
+     */
+    private fun launchAppFromFolder(app: AppInfo, view: View?, folder: HomeItem) {
+        val fromDrawer = folder.id.startsWith("drawer_group_") || isDrawerOpen
+        runIconClickAnim(view) {
+            closeFolderOverlay()
+            if (fromDrawer) {
+                clearDrawerSearchAndKeyboard()
+                closeDrawerAnimated {
+                    launchApp(app)
+                }
+            } else {
+                launchApp(app)
+            }
+        }
+    }
+
     private fun launchApp(app: AppInfo) {
         try {
             appRepo.launchApp(app)
@@ -9033,8 +9237,10 @@ class HomeActivity : AppCompatActivity() {
                     view.removeCallbacks(longPressRunnable)
                     if (draggingHomeItem?.id == item.id) {
                         // endDrag via dispatch
-                    } else if (!moved && !longPressArmed && !isOverviewMode) {
-                        openFolder(item)
+                    } else if (event.actionMasked == MotionEvent.ACTION_UP &&
+                        !moved && !longPressArmed && !isOverviewMode
+                    ) {
+                        runIconClickAnim(view) { openFolder(item) }
                     } else {
                         resetElevation(view)
                     }
@@ -9794,7 +10000,7 @@ class HomeActivity : AppCompatActivity() {
         }
         cell.addView(ImageView(this).apply {
             layoutParams = LinearLayout.LayoutParams(iconSize, iconSize)
-            setImageDrawable(safeIcon(app.icon))
+            setImageDrawable(scaledAppIcon(app, iconSize) ?: safeIcon(app.icon))
             scaleType = ImageView.ScaleType.FIT_CENTER
             adjustViewBounds = true
         })
@@ -9812,8 +10018,7 @@ class HomeActivity : AppCompatActivity() {
 
         cell.setOnClickListener {
             if (draggingApp != null || currentPopup != null) return@setOnClickListener
-            closeFolderOverlay()
-            launchApp(app)
+            launchAppFromFolder(app, cell, folder)
         }
 
         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
@@ -9887,9 +10092,7 @@ class HomeActivity : AppCompatActivity() {
                     if (!armed && !dragging && dist < touchSlop * 2 &&
                         this.draggingApp == null && currentPopup == null
                     ) {
-                        resetElevation(v)
-                        closeFolderOverlay()
-                        launchApp(app)
+                        launchAppFromFolder(app, v, folder)
                         return@setOnTouchListener true
                     }
                     resetElevation(v)
@@ -10382,15 +10585,42 @@ class HomeActivity : AppCompatActivity() {
         // Keep unlockReceiver registered so we still get SCREEN_OFF while stopped.
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        // Application already trims IconCache; here free transition GPU layers if hidden.
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+        ) {
+            try {
+                if (!dualTransitionActive) {
+                    clearDualLayers(keepIncoming = false)
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
     override fun onResume() {
+        // Detect warm UI early — skip disk I/O on pure soft resume (back from another app)
+        val softWarmEarly = try {
+            ::binding.isInitialized &&
+                binding.desktopContainer.childCount > 0 &&
+                allApps.isNotEmpty() &&
+                homeItems.isNotEmpty() &&
+                !prefs.pendingLayoutReload &&
+                !prefs.pendingDrawerReload &&
+                !screenWasOff
+        } catch (_: Exception) { false }
+
         try {
-            // Reload persisted globals (no notifications) so unlock never re-fires triggers
-            ReactionGlobalsStore.reloadFromDisk(this)
+            if (!softWarmEarly) {
+                // Cold / after settings / after screen-off: reload globals from disk
+                ReactionGlobalsStore.reloadFromDisk(this)
+                reactionEngine.clearAllRunning()
+            }
             // Grace window: ignore global-bool fires right after unlock/resume
-            globalTriggerGraceUntil = android.os.SystemClock.elapsedRealtime() + 1200L
+            globalTriggerGraceUntil = android.os.SystemClock.elapsedRealtime() +
+                (if (softWarmEarly) 400L else 1200L)
             ReactionGlobalsStore.addListener(globalBoolListener)
-            // Clear any stuck per-view locks from a killed animation mid-flight
-            reactionEngine.clearAllRunning()
         } catch (_: Exception) {}
 
         super.onResume()
@@ -10454,18 +10684,29 @@ class HomeActivity : AppCompatActivity() {
         }
 
         lifecycleScope.launch {
-            // Only hit PackageManager when list is still empty after cache check
-            if (allApps.isEmpty() || layoutReload) {
+            // Hit PackageManager when empty OR when icon-pack / layout must refresh
+            if (allApps.isEmpty() || layoutReload || drawerReload) {
                 try {
-                    appRepo.loadApps(force = layoutReload) { partial ->
+                    val apps = appRepo.loadApps(force = layoutReload || drawerReload) { partial ->
                         if (partial.isNotEmpty()) {
                             allApps = partial
-
                             rebuildAppIndex()
                             if (::drawerAdapter.isInitialized) {
                                 try { submitDrawerApps(partial) } catch (_: Exception) {}
                             }
+                            // Phase-1 and phase-2 both refresh chrome so dock/desktop
+                            // never lag behind the drawer after a pack switch.
+                            if (layoutReload || drawerReload) {
+                                try { renderDock() } catch (_: Exception) {}
+                                try {
+                                    if (layoutReload) renderDesktop()
+                                } catch (_: Exception) {}
+                            }
                         }
+                    }
+                    if (apps.isNotEmpty()) {
+                        allApps = apps
+                        rebuildAppIndex()
                     }
                 } catch (_: Exception) {}
             }
@@ -10495,7 +10736,12 @@ class HomeActivity : AppCompatActivity() {
                     drawerIconPx = size
                     try { drawerAdapter.updateIconSize(size) } catch (_: Exception) {}
                 }
-                if (allApps.isNotEmpty()) submitDrawerApps(allApps)
+                if (allApps.isNotEmpty()) {
+                    submitDrawerApps(allApps)
+                    // DiffUtil can skip rebinds when only Drawable refs change subtly;
+                    // force every visible cell to pick up the new pack bitmaps.
+                    try { drawerAdapter.notifyDataSetChanged() } catch (_: Exception) {}
+                }
             }
 
             val needFullPaint =
@@ -10514,8 +10760,15 @@ class HomeActivity : AppCompatActivity() {
                 lastShowDrawerBtn = prefs.showDrawerButton
                 dockPageIndex = 0
                 paintDesktopNow()
-            } else if (drawerReload) {
-                // Drawer list only — desktop stays as-is
+                // paintDesktopNow already calls renderDock; call again after apps
+                // settled so pack icons from the final loadApps return are visible.
+                try { renderDock() } catch (_: Exception) {}
+            } else if (drawerReload || layoutReload) {
+                // Pack / drawer-only refresh: keep desktop views if possible, always rebuild dock
+                try { renderDock() } catch (_: Exception) {}
+                if (layoutReload) {
+                    try { renderDesktop() } catch (_: Exception) {}
+                }
             } else {
                 applySettingsFromPrefs(forceRender = false)
             }

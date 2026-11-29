@@ -11,6 +11,9 @@ import org.xmlpull.v1.XmlPullParser
 
 class IconPackManager(private val context: Context) {
 
+    private fun iconCache(): IconCache? =
+        (context.applicationContext as? com.romaster.launcher.RomasterApp)?.iconCache
+
     private val prefs = context.getSharedPreferences("romaster_icons", Context.MODE_PRIVATE)
     private val pm = context.packageManager
 
@@ -69,6 +72,8 @@ class IconPackManager(private val context: Context) {
         prefs.edit().putString(PREF_CURRENT_PACK, packageName).apply()
         componentToDrawable.clear()
         packResources = null
+        // Full icon cache wipe so scaled defaults cannot stick after a pack switch
+        try { iconCache()?.clear() } catch (_: Exception) {}
         if (!packageName.isNullOrBlank()) {
             loadPack(packageName)
         }
@@ -81,6 +86,9 @@ class IconPackManager(private val context: Context) {
         if (currentPackPackage.isNullOrBlank() || packResources == null) {
             return defaultIcon
         }
+
+        val cacheKey = "pack:$currentPackPackage:$packageName/$activityName"
+        iconCache()?.get(cacheKey)?.let { return it }
 
         val key = "$packageName/$activityName"
         val drawableName = componentToDrawable[key]
@@ -96,7 +104,11 @@ class IconPackManager(private val context: Context) {
             try {
                 val resId = packResources!!.getIdentifier(name, "drawable", currentPackPackage)
                 if (resId != 0) {
-                    return packResources!!.getDrawable(resId, null)
+                    val d = packResources!!.getDrawable(resId, null)
+                    if (d != null) {
+                        iconCache()?.put(cacheKey, d)
+                        return d
+                    }
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to load $name from $currentPackPackage", e)

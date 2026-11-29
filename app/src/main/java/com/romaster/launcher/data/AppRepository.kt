@@ -107,6 +107,11 @@ class AppRepository(private val context: Context) {
             if (!force && _apps.value.isNotEmpty()) {
                 fast = _apps.value
             } else {
+                // New full scan — drop stale scaled bitmaps from previous pack
+                try {
+                    (context.applicationContext as? com.romaster.launcher.RomasterApp)
+                        ?.iconCache?.clear()
+                } catch (_: Exception) {}
                 // ── Phase 1: package list + default icons only ──
                 fast = withContext(Dispatchers.IO) {
                     val mainIntent = Intent(Intent.ACTION_MAIN, null).apply {
@@ -128,8 +133,18 @@ class AppRepository(private val context: Context) {
                         } catch (_: Exception) {
                             packageName
                         }
-                        val defaultIcon = try {
-                            ri.loadIcon(pm)
+                        val cacheKey = "default:$packageName/$activityName"
+                        val cachedIcon = try {
+                            (context.applicationContext as? com.romaster.launcher.RomasterApp)
+                                ?.iconCache?.get(cacheKey)
+                        } catch (_: Exception) { null }
+                        val defaultIcon = cachedIcon ?: try {
+                            ri.loadIcon(pm)?.also { d ->
+                                try {
+                                    (context.applicationContext as? com.romaster.launcher.RomasterApp)
+                                        ?.iconCache?.put(cacheKey, d)
+                                } catch (_: Exception) {}
+                            }
                         } catch (_: Exception) {
                             null
                         }

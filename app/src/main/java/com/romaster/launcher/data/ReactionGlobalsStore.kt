@@ -127,4 +127,13 @@ object ReactionGlobalsStore {
         memoryCache = null
         ensureCache(context)
     }
+
+    /** Wipe all globals from memory and disk (factory reset). */
+    fun clearAll(context: Context) {
+        memoryCache = mutableMapOf()
+        try {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().commit()
+        } catch (_: Exception) {}
+    }
+
 }

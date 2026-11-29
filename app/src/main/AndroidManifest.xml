@@ -54,6 +54,7 @@
             android:exported="true"
             android:launchMode="singleTask"
             android:clearTaskOnLaunch="true"
+            android:stateNotNeeded="true"
             android:theme="@style/Theme.RomasterLauncher.Home"
             android:windowSoftInputMode="adjustNothing"
             android:configChanges="keyboard|keyboardHidden|mcc|mnc|orientation|screenSize|screenLayout|smallestScreenSize|uiMode">

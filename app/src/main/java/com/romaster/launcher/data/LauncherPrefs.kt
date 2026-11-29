@@ -110,7 +110,17 @@ class LauncherPrefs(context: Context) {
             prefs.edit().putBoolean("unlock_animations", value).apply()
         }
 
-var pageTransition: String
+    /**
+     * Icon tap launch animation:
+     * none | bounce | zoom | squash | spin
+     */
+    var iconClickAnim: String
+        get() = prefs.getString("icon_click_anim", "none") ?: "none"
+        set(value) {
+            prefs.edit().putString("icon_click_anim", value).apply()
+        }
+
+    var pageTransition: String
         get() = prefs.getString("page_transition", "simple") ?: "simple"
         set(value) {
             prefs.edit().putString("page_transition", value).apply()
@@ -215,6 +225,11 @@ var pageTransition: String
             prefs.edit().putBoolean("pending_layout_reload", value).apply()
         }
 
+    var skipNextDesktopFullRender: Boolean
+        get() = prefs.getBoolean("skip_next_desktop_full_render", false)
+        set(v) = prefs.edit().putBoolean("skip_next_desktop_full_render", v).apply()
+
+
     /** Convenience: sets both (backup restore). Prefer the specific flags. */
     var pendingHomeReload: Boolean
         get() = pendingLayoutReload || pendingDrawerReload
@@ -242,6 +257,7 @@ var pageTransition: String
             put("dockGlassBorder", dockGlassBorder)
             put("drawerAlphabetical", drawerAlphabetical)
             put("unlockAnimationsEnabled", unlockAnimationsEnabled)
+            put("iconClickAnim", iconClickAnim)
             put("wallpaperScroll", wallpaperScroll)
             put("pageTransition", pageTransition)
             put("folderScrollMode", folderScrollMode)
@@ -269,6 +285,7 @@ var pageTransition: String
         if (obj.has("dockGlassBorder")) dockGlassBorder = obj.getBoolean("dockGlassBorder")
         if (obj.has("drawerAlphabetical")) drawerAlphabetical = obj.getBoolean("drawerAlphabetical")
         if (obj.has("unlockAnimationsEnabled")) unlockAnimationsEnabled = obj.getBoolean("unlockAnimationsEnabled")
+        if (obj.has("iconClickAnim")) iconClickAnim = obj.getString("iconClickAnim")
         if (obj.has("pageTransition")) pageTransition = obj.getString("pageTransition")
         if (obj.has("folderScrollMode")) folderScrollMode = obj.getString("folderScrollMode")
         if (obj.has("folderColumns")) folderColumns = obj.getInt("folderColumns")

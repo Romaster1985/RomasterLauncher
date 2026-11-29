@@ -21,12 +21,12 @@ import com.romaster.launcher.data.AppInfo
 import kotlin.math.hypot
 
 class AppIconAdapter(
-    private val onClick: (AppInfo) -> Unit,
+    private val onClick: (AppInfo, View) -> Unit,
     private val onLongPressArmed: ((AppInfo, View) -> Unit)? = null,
     private val onStartDrag: ((AppInfo, View, MotionEvent) -> Unit)? = null,
     private val onCancelElevate: ((View) -> Unit)? = null,
     private val onHideApp: ((AppInfo) -> Unit)? = null,
-    private val onGroupClick: ((String) -> Unit)? = null,
+    private val onGroupClick: ((String, View) -> Unit)? = null,
     iconSizePx: Int = 0,
     private val columns: Int = 4
 ) : ListAdapter<AppIconAdapter.Row, RecyclerView.ViewHolder>(DiffCallback()) {
@@ -209,7 +209,7 @@ class AppIconAdapter(
             iconImage.setImageDrawable(group.icon)
             iconLabel.text = group.name
             applyIconSize()
-            itemView.setOnClickListener { onGroupClick?.invoke(group.id) }
+            itemView.setOnClickListener { onGroupClick?.invoke(group.id, itemView) }
             itemView.setOnTouchListener(null)
             itemView.isClickable = true
         }
@@ -218,11 +218,15 @@ class AppIconAdapter(
             appRef = app
             cancelPending()
             resetVisual()
-            iconImage.setImageDrawable(
-                try {
-                    (app.icon?.constantState?.newDrawable() ?: app.icon)?.mutate()
-                } catch (_: Exception) { app.icon }
-            )
+            val size = iconSizePx
+            val cache = try {
+                (itemView.context.applicationContext as? com.romaster.launcher.RomasterApp)?.iconCache
+            } catch (_: Exception) { null }
+            val baseKey = "app:${app.packageName}/${app.activityName}"
+            val scaled = try {
+                cache?.getScaled(baseKey, app.icon, size)
+            } catch (_: Exception) { null }
+            iconImage.setImageDrawable(scaled ?: app.icon)
             iconLabel.text = app.label
             applyIconSize()
 
@@ -276,7 +280,7 @@ class AppIconAdapter(
                             longPressArmed -> {
                                 // keep elevated for menu
                             }
-                            !canceledByScroll && dist <= touchSlop -> onClick(liveApp)
+                            !canceledByScroll && dist <= touchSlop -> onClick(liveApp, itemView)
                             else -> {
                                 resetVisual()
                                 onCancelElevate?.invoke(v)

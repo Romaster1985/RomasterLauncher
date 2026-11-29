@@ -228,11 +228,14 @@ class SettingsActivity : AppCompatActivity() {
         section("Apariencia")
         val pack = iconPackManager.getCurrentPackPackage()
         row("Pack de iconos", if (pack.isNullOrBlank()) "Por defecto" else pack) { showIconPackPicker() }
+        row("Animaciones de íconos", iconClickAnimLabel(prefs.iconClickAnim)) { showIconClickAnimPicker() }
 
         section("Sistema")
         row("Launcher predeterminado", "Abrir configuración del sistema") { openDefaultLauncherSettings() }
         row("Copia de seguridad", "Elegir carpeta y nombre…") { exportBackup() }
         row("Restaurar copia", "Elegir JSON o ZIP…") { importBackup() }
+        row("Reiniciar Launcher", "Cierra y vuelve a abrir el launcher") { confirmRestartLauncher() }
+        row("Restablecer de fábrica", "Borra layout, packs, grupos y preferencias") { confirmFactoryReset() }
         row("Acerca de", "Romaster Launcher") { showAbout() }
     }
 
@@ -422,30 +425,162 @@ class SettingsActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun iconClickAnimLabel(key: String): String = when (key) {
+        "bounce" -> "Toque con rebote"
+        "zoom" -> "Zoom hacia nosotros"
+        "squash" -> "Aplastado elástico"
+        "spin" -> "Giro y desvanecer"
+        else -> "Sin animación"
+    }
+
+    private fun showIconClickAnimPicker() {
+        val keys = arrayOf("none", "bounce", "zoom", "squash", "spin")
+        val labels = keys.map { iconClickAnimLabel(it) }.toTypedArray()
+        val current = keys.indexOf(prefs.iconClickAnim).coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle("Animaciones de íconos")
+            .setSingleChoiceItems(labels, current) { dialog, which ->
+                prefs.iconClickAnim = keys[which]
+                dialog.dismiss()
+                rebuild()
+            }
+            .setNegativeButton(getString(R.string.cancel), null)
+            .show()
+    }
+
     private fun showIconPackPicker() {
         val packs = mutableListOf<IconPackInfo>()
         packs.add(IconPackInfo("__default__", getString(R.string.default_icons), null))
         packs.addAll(iconPackManager.getAvailableIconPacks())
-        val names = packs.map { it.name }.toTypedArray()
-        AlertDialog.Builder(this)
+
+        val density = resources.displayMetrics.density
+        val container = android.widget.ScrollView(this)
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((12 * density).toInt(), (8 * density).toInt(), (12 * density).toInt(), (8 * density).toInt())
+        }
+        container.addView(col)
+
+        val dialog = AlertDialog.Builder(this)
             .setTitle(getString(R.string.icon_pack))
-            .setItems(names) { _, which ->
-                val selected = packs[which]
-                if (selected.packageName == "__default__") iconPackManager.setIconPack(null)
-                else iconPackManager.setIconPack(selected.packageName)
+            .setView(container)
+            .setNegativeButton(getString(R.string.cancel), null)
+            .create()
+
+        val iconSize = (40 * density).toInt()
+        packs.forEach { packInfo ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                setPadding((8 * density).toInt(), (10 * density).toInt(), (8 * density).toInt(), (10 * density).toInt())
+                isClickable = true
+                isFocusable = true
+            }
+            row.addView(android.widget.ImageView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(iconSize, iconSize).apply {
+                    marginEnd = (14 * density).toInt()
+                }
+                scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+                if (packInfo.icon != null) {
+                    setImageDrawable(packInfo.icon)
+                } else {
+                    setImageResource(R.mipmap.ic_launcher)
+                }
+            })
+            row.addView(TextView(this).apply {
+                text = packInfo.name
+                setTextColor(0xFFFFFFFF.toInt())
+                textSize = 16f
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            row.setOnClickListener {
+                if (packInfo.packageName == "__default__") iconPackManager.setIconPack(null)
+                else iconPackManager.setIconPack(packInfo.packageName)
                 appRepo.forceRefresh()
+                prefs.pendingLayoutReload = true
+                prefs.pendingDrawerReload = true
+                dialog.dismiss()
                 lifecycleScope.launch {
                     appRepo.loadApps(force = true)
-                    // HomeActivity keeps a local allApps cache — force full desktop+drawer
-                    // rebuild when the user returns so icons actually change on screen.
-                    prefs.pendingLayoutReload = true
-                    prefs.pendingDrawerReload = true
                     Toast.makeText(this@SettingsActivity, "Pack aplicado", Toast.LENGTH_SHORT).show()
                     rebuild()
                 }
             }
+            col.addView(row)
+        }
+        dialog.show()
+    }
+
+
+    private fun confirmRestartLauncher() {
+        AlertDialog.Builder(this)
+            .setTitle("Reiniciar Launcher")
+            .setMessage("¿Cerrar por completo y volver a abrir Romaster Launcher?")
+            .setPositiveButton("Reiniciar") { _, _ -> restartLauncherProcess() }
             .setNegativeButton(getString(R.string.cancel), null)
             .show()
+    }
+
+    private fun confirmFactoryReset() {
+        AlertDialog.Builder(this)
+            .setTitle("Restablecer de fábrica")
+            .setMessage(
+                "Se borrarán el escritorio, dock, carpetas, grupos del cajón, pack de íconos, " +
+                    "animaciones, variables de reacciones, GIFs guardados y todas las preferencias.\n\n" +
+                    "Esta acción no se puede deshacer."
+            )
+            .setPositiveButton("Borrar todo") { _, _ -> performFactoryReset() }
+            .setNegativeButton(getString(R.string.cancel), null)
+            .show()
+    }
+
+    private fun performFactoryReset() {
+        try {
+            val names = listOf(
+                "romaster_prefs",
+                "romaster_home",
+                "romaster_drawer_groups",
+                "romaster_icons",
+                "romaster_reaction_globals"
+            )
+            for (n in names) {
+                getSharedPreferences(n, MODE_PRIVATE).edit().clear().commit()
+            }
+            try {
+                val gifs = java.io.File(filesDir, "gifs")
+                if (gifs.exists()) gifs.deleteRecursively()
+            } catch (_: Exception) {}
+            try {
+                com.romaster.launcher.data.ReactionGlobalsStore.clearAll(this)
+            } catch (_: Exception) {}
+            try {
+                (application as? RomasterApp)?.iconCache?.clear()
+            } catch (_: Exception) {}
+            try {
+                (application as? RomasterApp)?.iconPackManager?.setIconPack(null)
+            } catch (_: Exception) {}
+            Toast.makeText(this, "Restablecido. Reiniciando…", Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "Error al restablecer: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+        restartLauncherProcess()
+    }
+
+    private fun restartLauncherProcess() {
+        try {
+            val launch = packageManager.getLaunchIntentForPackage(packageName)
+            if (launch != null) {
+                launch.addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP
+                )
+                startActivity(launch)
+            }
+        } catch (_: Exception) {}
+        try { finishAffinity() } catch (_: Exception) {}
+        try { android.os.Process.killProcess(android.os.Process.myPid()) } catch (_: Exception) {}
+        Runtime.getRuntime().exit(0)
     }
 
     private fun openDefaultLauncherSettings() {
