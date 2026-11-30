@@ -121,9 +121,19 @@ class LauncherPrefs(context: Context) {
         }
 
     var pageTransition: String
-        get() = prefs.getString("page_transition", "simple") ?: "simple"
+        get() {
+            val v = prefs.getString("page_transition", "simple") ?: "simple"
+            return when (v) {
+                "paper", "cylinder" -> "simple"
+                else -> v
+            }
+        }
         set(value) {
-            prefs.edit().putString("page_transition", value).apply()
+            val v = when (value) {
+                "paper", "cylinder" -> "simple"
+                else -> value
+            }
+            prefs.edit().putString("page_transition", v).apply()
         }
 
     /** off | on | inverse — wallpaper parallax when changing desktop pages */

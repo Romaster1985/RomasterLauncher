@@ -177,6 +177,11 @@ class HomeActivity : AppCompatActivity() {
     private var incomingPageLayer: FrameLayout? = null
     private var dualTransitionDir = 0 // -1 next (finger left), +1 prev (finger right)
     private var dualTransitionActive = false
+    /** Nova-style page scrubber above the dock / drawer button */
+    private var pageStripHost: FrameLayout? = null
+    private var pageStripTrack: View? = null
+    private var pageStripThumb: View? = null
+    private var pageStripHideRunnable: Runnable? = null
     private var suppressWidgetSizeOptions = false
     /** Auto-recover broken widgets (standalone + stack members) after cold start / bind fail */
     private val widgetRecoverPending = mutableSetOf<String>()
@@ -1837,46 +1842,176 @@ class HomeActivity : AppCompatActivity() {
         val container = binding.desktopContainer
         val out = outgoingPageLayer
         val inc = incomingPageLayer
+
+        // Release GPU texture layers — permanent HARDWARE layers cause lag/RAM pressure
+        try {
+            out?.setLayerType(View.LAYER_TYPE_NONE, null)
+            inc?.setLayerType(View.LAYER_TYPE_NONE, null)
+        } catch (_: Exception) {}
+
+        // Reset only LAYER transforms (never child translationX/Y — those are grid positions)
+        fun resetLayerShell(layer: View?) {
+            if (layer == null) return
+            layer.animate().cancel()
+            layer.translationX = 0f
+            layer.translationY = 0f
+            layer.rotation = 0f
+            layer.rotationY = 0f
+            layer.rotationX = 0f
+            layer.scaleX = 1f
+            layer.scaleY = 1f
+            layer.alpha = 1f
+        }
+        resetLayerShell(out)
+        resetLayerShell(inc)
+
         outgoingPageLayer = null
         incomingPageLayer = null
         dualTransitionActive = false
         dualTransitionDir = 0
 
         if (keepIncoming && inc != null) {
-            // Snapshot reaction transforms from both layers before flattening
-            snapshotVisibleGifAnimStates(container)
-            if (out != null) snapshotVisibleGifAnimStates(out)
-            snapshotVisibleGifAnimStates(inc)
-            // Flatten incoming children into container
+            try {
+                snapshotVisibleGifAnimStates(container)
+                if (out != null) snapshotVisibleGifAnimStates(out)
+                snapshotVisibleGifAnimStates(inc)
+            } catch (_: Exception) {}
             val children = mutableListOf<View>()
             for (i in 0 until inc.childCount) children.add(inc.getChildAt(i))
             container.removeAllViews()
             for (ch in children) {
-                inc.removeView(ch)
+                (ch.parent as? ViewGroup)?.removeView(ch)
+                // Clear effect-only transforms; keep translationX/Y (grid placement via setX/setY)
+                ch.rotation = 0f
+                ch.rotationY = 0f
+                ch.rotationX = 0f
+                ch.scaleX = 1f
+                ch.scaleY = 1f
                 container.addView(ch)
             }
             container.post { refreshVisibleWidgetSizes() }
         } else if (!keepIncoming && out != null) {
-            // Restore outgoing — still snapshot any transforms first
-            snapshotVisibleGifAnimStates(container)
-            snapshotVisibleGifAnimStates(out)
-            if (inc != null) snapshotVisibleGifAnimStates(inc)
+            try {
+                snapshotVisibleGifAnimStates(container)
+                snapshotVisibleGifAnimStates(out)
+                if (inc != null) snapshotVisibleGifAnimStates(inc)
+            } catch (_: Exception) {}
             val children = mutableListOf<View>()
             for (i in 0 until out.childCount) children.add(out.getChildAt(i))
             container.removeAllViews()
             for (ch in children) {
-                out.removeView(ch)
+                (ch.parent as? ViewGroup)?.removeView(ch)
+                ch.rotation = 0f
+                ch.rotationY = 0f
+                ch.rotationX = 0f
+                ch.scaleX = 1f
+                ch.scaleY = 1f
                 container.addView(ch)
             }
         } else {
-            snapshotVisibleGifAnimStates(container)
+            try { snapshotVisibleGifAnimStates(container) } catch (_: Exception) {}
             container.removeAllViews()
             renderDesktop()
         }
         resetDesktopTransforms()
+        try { showPageStrip(currentPage.toFloat(), animateHide = true) } catch (_: Exception) {}
     }
 
     /** Build a page layer with icons for a given screen index */
+
+    /**
+     * Page layer that can diagonally clip itself for the "paper" reveal effect.
+     * Clip path is convex-ish and cheap (no mesh, no offscreen bitmap).
+     */
+    private class TransitionLayer(context: android.content.Context) : FrameLayout(context) {
+        var paperMode: Boolean = false
+        var paperProgress: Float = 0f
+            set(value) {
+                field = value.coerceIn(0f, 1f)
+                invalidate()
+            }
+        var paperDelta: Int = 1
+        private val clipPath = android.graphics.Path()
+
+        override fun dispatchDraw(canvas: android.graphics.Canvas) {
+            if (!paperMode || paperProgress <= 0.001f) {
+                super.dispatchDraw(canvas)
+                return
+            }
+            if (paperProgress >= 0.999f) {
+                // Fully peeled away — draw nothing
+                return
+            }
+            val wf = width.toFloat().coerceAtLeast(1f)
+            val hf = height.toFloat().coerceAtLeast(1f)
+            val p = paperProgress
+            clipPath.reset()
+            if (paperDelta > 0) {
+                // Swipe to next: peel from bottom-right, uncover destination underneath
+                clipPath.moveTo(0f, 0f)
+                clipPath.lineTo(wf, 0f)
+                clipPath.lineTo(wf, hf * (1f - p))
+                clipPath.lineTo(wf * (1f - p), hf)
+                clipPath.lineTo(0f, hf)
+                clipPath.close()
+            } else {
+                // Swipe to previous: peel from top-left (mirror)
+                clipPath.moveTo(wf * p, 0f)
+                clipPath.lineTo(wf, 0f)
+                clipPath.lineTo(wf, hf)
+                clipPath.lineTo(0f, hf)
+                clipPath.lineTo(0f, hf * p)
+                clipPath.close()
+            }
+            canvas.save()
+            canvas.clipPath(clipPath)
+            super.dispatchDraw(canvas)
+            canvas.restore()
+        }
+    }
+
+    /** Per-child cylindrical warp: center lower, edges higher + side tilt/scale. */
+    private fun applyCylinderChildren(layer: ViewGroup?, intensity: Float) {
+        if (layer == null) return
+        val w = layer.width.toFloat().coerceAtLeast(1f)
+        val h = layer.height.toFloat().coerceAtLeast(1f)
+        val amp = h * 0.16f * intensity.coerceIn(0f, 1f)
+        val n = layer.childCount
+        for (i in 0 until n) {
+            val child = layer.getChildAt(i) ?: continue
+            if (child === dropOverlay) continue
+            val baseCx = child.left + child.width / 2f
+            val t = ((baseCx / w) * 2f - 1f).coerceIn(-1f, 1f)
+            // Center sits lower; sides rise (cylinder radius above screen)
+            child.translationY = amp * (1f - t * t)
+            child.rotation = t * 20f * intensity
+            val side = kotlin.math.abs(t)
+            child.scaleX = (1f - side * 0.28f * intensity).coerceAtLeast(0.55f)
+            child.scaleY = (1f - side * 0.10f * intensity).coerceAtLeast(0.75f)
+        }
+    }
+
+    private fun resetLayerChildren(layer: ViewGroup?) {
+        // Intentionally does NOT touch translationX/Y:
+        // desktop icons/widgets are placed with view.x / view.y (translation-based).
+        // Zeroing translationY was piling every icon at the top during page transitions.
+        if (layer == null) return
+        for (i in 0 until layer.childCount) {
+            val child = layer.getChildAt(i) ?: continue
+            if (child === dropOverlay) continue
+            child.rotation = 0f
+            child.rotationY = 0f
+            child.rotationX = 0f
+            child.scaleX = 1f
+            child.scaleY = 1f
+        }
+        if (layer is TransitionLayer) {
+            layer.paperMode = false
+            layer.paperProgress = 0f
+        }
+    }
+
+
     private fun buildPageLayer(screen: Int): FrameLayout {
         val layer = FrameLayout(this).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -2039,25 +2174,92 @@ class HomeActivity : AppCompatActivity() {
         outgoing.cameraDistance = cam
         incoming.cameraDistance = cam
 
-        when (effect) {
-            "cube" -> {
-                // True cube: both faces visible, rotate around vertical axis with slight X shift
-                // Outgoing face turns away; incoming comes from the side
-                val angle = 90f * p
-                outgoing.rotationY = sign * angle
-                incoming.rotationY = sign * (angle - 90f)
-                // Small X displacement so faces don't feel glued to center (stay on-screen)
-                val shift = w * 0.35f * p
-                outgoing.translationX = sign * shift
-                incoming.translationX = sign * (shift - w * 0.35f)
-                outgoing.alpha = (1f - p * 0.35f).coerceIn(0.4f, 1f)
-                incoming.alpha = (0.4f + p * 0.6f).coerceIn(0.4f, 1f)
+        // paper/cylinder removed — treat legacy prefs as simple
+        val effectKey = when (effect) {
+            "paper", "cylinder" -> "simple"
+            else -> effect
+        }
+        // Never reset child translationX/Y here (grid positions). Layer shell is enough.
+
+        when (effectKey) {
+            "hinge" -> {
+                // Bisagra: cada página pivota en su borde fijo (como una puerta).
+                // Antes se llamaba "cube"; se renombró porque no formaba un cubo 3D.
+                if (pageDelta > 0) {
+                    outgoing.pivotX = w
+                    incoming.pivotX = 0f
+                    outgoing.rotationY = -90f * p
+                    incoming.rotationY = 90f * (1f - p)
+                } else {
+                    outgoing.pivotX = 0f
+                    incoming.pivotX = w
+                    outgoing.rotationY = 90f * p
+                    incoming.rotationY = -90f * (1f - p)
+                }
+                outgoing.pivotY = h / 2f
+                incoming.pivotY = h / 2f
+                outgoing.translationX = 0f
+                incoming.translationX = 0f
+                outgoing.rotationX = 0f
+                incoming.rotationX = 0f
+                outgoing.rotation = 0f
+                incoming.rotation = 0f
                 outgoing.scaleX = baseScale
                 outgoing.scaleY = baseScale
                 incoming.scaleX = baseScale
                 incoming.scaleY = baseScale
+                outgoing.alpha = 1f
+                incoming.alpha = 1f
+            }
+            "cube" -> {
+                // Cubo real visto de frente (sin caras superior/inferior).
+                // La arista compartida se desplaza por la pantalla y ambas caras
+                // rotan alrededor de ESA arista, así quedan siempre sincronizadas.
+                // Secuencia: frente plano → ambas caras a 45° (arista al centro) → nueva frente.
+                val edgeX = if (pageDelta > 0) {
+                    // Avance a la siguiente: arista viaja de derecha (w) → izquierda (0)
+                    w * (1f - p)
+                } else {
+                    // Retroceso: arista viaja de izquierda (0) → derecha (w)
+                    w * p
+                }
+                // Perspectiva más marcada para que se lea el volumen del cubo
+                val cam = 5.5f * resources.displayMetrics.density * w
+                outgoing.cameraDistance = cam
+                incoming.cameraDistance = cam
+
+                if (pageDelta > 0) {
+                    // Outgoing: pivote en su borde derecho, colocado en edgeX
+                    outgoing.pivotX = w
+                    outgoing.pivotY = h / 2f
+                    outgoing.translationX = edgeX - w
+                    outgoing.rotationY = -90f * p
+                    // Incoming: pivote en su borde izquierdo, colocado en edgeX
+                    incoming.pivotX = 0f
+                    incoming.pivotY = h / 2f
+                    incoming.translationX = edgeX
+                    incoming.rotationY = 90f * (1f - p)
+                } else {
+                    outgoing.pivotX = 0f
+                    outgoing.pivotY = h / 2f
+                    outgoing.translationX = edgeX
+                    outgoing.rotationY = 90f * p
+                    incoming.pivotX = w
+                    incoming.pivotY = h / 2f
+                    incoming.translationX = edgeX - w
+                    incoming.rotationY = -90f * (1f - p)
+                }
                 outgoing.rotationX = 0f
                 incoming.rotationX = 0f
+                outgoing.rotation = 0f
+                incoming.rotation = 0f
+                outgoing.scaleX = baseScale
+                outgoing.scaleY = baseScale
+                incoming.scaleX = baseScale
+                incoming.scaleY = baseScale
+                // Ocultar cara casi de canto para evitar artefactos de raster
+                outgoing.alpha = if (p < 0.97f) 1f else 0f
+                incoming.alpha = if (p > 0.03f) 1f else 1f
             }
             "flip" -> {
                 outgoing.rotationY = sign * 180f * p
@@ -2119,6 +2321,73 @@ class HomeActivity : AppCompatActivity() {
                 outgoing.rotationY = 0f
                 incoming.rotationY = 0f
             }
+            "swing" -> {
+                // Swing: 90° roll + horizontal displacement (X).
+                // Pivot below the page content (under the dock / page marker), not above it.
+                val pivotY = h + (56f * resources.displayMetrics.density)
+                outgoing.pivotX = w / 2f
+                outgoing.pivotY = pivotY
+                incoming.pivotX = w / 2f
+                incoming.pivotY = pivotY
+                outgoing.rotationY = 0f
+                incoming.rotationY = 0f
+                outgoing.rotationX = 0f
+                incoming.rotationX = 0f
+                outgoing.scaleX = baseScale
+                outgoing.scaleY = baseScale
+                incoming.scaleX = baseScale
+                incoming.scaleY = baseScale
+                val maxAngle = 90f
+                // X shift finishes taking the page off-screen together with the 90° roll
+                val arcX = w * 0.85f
+                if (pageDelta > 0) {
+                    outgoing.rotation = -maxAngle * p
+                    incoming.rotation = maxAngle * (1f - p)
+                    outgoing.translationX = -arcX * p
+                    incoming.translationX = arcX * (1f - p)
+                } else {
+                    outgoing.rotation = maxAngle * p
+                    incoming.rotation = -maxAngle * (1f - p)
+                    outgoing.translationX = arcX * p
+                    incoming.translationX = -arcX * (1f - p)
+                }
+                // Safety: hide residual tip in the last stretch
+                outgoing.alpha = if (p < 0.90f) 1f else 0f
+                incoming.alpha = if (p > 0.10f) 1f else 1f
+            }
+            "rotate" -> {
+                // Rotar: same idea as the big-circle sketch — pivot BELOW the dock
+                // (outside the screen). Pages orbit on that circle; at ±90° they sit
+                // on the sides, fully outside the red viewport frame.
+                val pivotY = h + (h * 0.40f) // centro del círculo bajo el dock
+                outgoing.pivotX = w / 2f
+                outgoing.pivotY = pivotY
+                incoming.pivotX = w / 2f
+                incoming.pivotY = pivotY
+                outgoing.rotationY = 0f
+                incoming.rotationY = 0f
+                outgoing.rotationX = 0f
+                incoming.rotationX = 0f
+                outgoing.translationX = 0f
+                incoming.translationX = 0f
+                outgoing.scaleX = baseScale
+                outgoing.scaleY = baseScale
+                incoming.scaleX = baseScale
+                incoming.scaleY = baseScale
+                val maxAngle = 90f
+                if (pageDelta > 0) {
+                    // Página actual gira hacia la izquierda (sale del marco rojo)
+                    outgoing.rotation = -maxAngle * p
+                    // Destino entra desde la derecha (estaba a +90°)
+                    incoming.rotation = maxAngle * (1f - p)
+                } else {
+                    outgoing.rotation = maxAngle * p
+                    incoming.rotation = -maxAngle * (1f - p)
+                }
+                // At ±90° the page is sideways outside the frame; hide residual tips
+                outgoing.alpha = if (p < 0.90f) 1f else 0f
+                incoming.alpha = if (p > 0.10f) 1f else 1f
+            }
             "none" -> {
                 outgoing.alpha = if (p < 0.5f) 1f else 0f
                 incoming.alpha = if (p >= 0.5f) 1f else 0f
@@ -2159,6 +2428,131 @@ class HomeActivity : AppCompatActivity() {
         }
     }
 
+
+    private fun ensurePageStrip() {
+        if (pageStripHost != null) return
+        val density = resources.displayMetrics.density
+        val stripH = (8 * density).toInt()
+        // Overlay on homeRoot, anchored to top of bottomBar — does NOT change
+        // desktopContainer height (avoids the tiny bottom clip during transitions).
+        val host = FrameLayout(this).apply {
+            id = View.generateViewId()
+            alpha = 0f
+            visibility = View.INVISIBLE
+            isClickable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            elevation = 12f * density
+        }
+        val track = View(this)
+        val thumb = View(this)
+        host.addView(track)
+        host.addView(thumb)
+        pageStripHost = host
+        pageStripTrack = track
+        pageStripThumb = thumb
+        try {
+            val lp = androidx.constraintlayout.widget.ConstraintLayout.LayoutParams(
+                androidx.constraintlayout.widget.ConstraintLayout.LayoutParams.MATCH_CONSTRAINT,
+                stripH
+            ).apply {
+                bottomToTop = binding.bottomBar.id
+                startToStart = androidx.constraintlayout.widget.ConstraintLayout.LayoutParams.PARENT_ID
+                endToEnd = androidx.constraintlayout.widget.ConstraintLayout.LayoutParams.PARENT_ID
+                // Overlap slightly into the bottomBar so we don't steal desktop space
+                bottomMargin = -stripH / 2
+            }
+            binding.homeRoot.addView(host, lp)
+        } catch (_: Exception) {
+            try {
+                binding.bottomBar.addView(
+                    host,
+                    0,
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        stripH
+                    )
+                )
+            } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * @param page fractional page index (e.g. 1.4 while swiping from 1 → 2)
+     * @param animateHide when true, schedule fade-out after a short delay
+     */
+    private fun showPageStrip(page: Float, animateHide: Boolean) {
+        val pages = prefs.pageCount.coerceAtLeast(1)
+        if (pages <= 1 || isOverviewMode || isDrawerOpen) {
+            pageStripHost?.animate()?.cancel()
+            pageStripHost?.visibility = View.INVISIBLE
+            pageStripHost?.alpha = 0f
+            return
+        }
+        ensurePageStrip()
+        val host = pageStripHost ?: return
+        val track = pageStripTrack ?: return
+        val thumb = pageStripThumb ?: return
+        val density = resources.displayMetrics.density
+        val screenW = resources.displayMetrics.widthPixels.toFloat()
+        // Nova-ish: ~1/N of the screen width for N pages
+        val trackW = (screenW / pages).coerceIn(screenW * 0.18f, screenW * 0.52f)
+        val trackH = (2.2f * density).coerceAtLeast(2f)
+        val thumbW = (trackW / pages).coerceAtLeast(8f * density)
+        val maxTravel = (trackW - thumbW).coerceAtLeast(0f)
+        val maxPage = (pages - 1).coerceAtLeast(1)
+        val frac = (page / maxPage.toFloat()).coerceIn(0f, 1f)
+
+        host.visibility = View.VISIBLE
+        host.animate().cancel()
+        host.alpha = 1f
+
+        val hostW = host.width.takeIf { it > 0 }?.toFloat() ?: screenW
+        val left = ((hostW - trackW) / 2f).coerceAtLeast(0f)
+        // Layout track/thumb once; update only translation continuously (smooth with finger)
+        val needLayout = track.width != trackW.toInt() || thumb.width != thumbW.toInt()
+        if (needLayout || track.background == null) {
+            track.layoutParams = FrameLayout.LayoutParams(trackW.toInt(), trackH.toInt()).apply {
+                gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                marginStart = left.toInt()
+            }
+            thumb.layoutParams = FrameLayout.LayoutParams(thumbW.toInt(), trackH.toInt()).apply {
+                gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                marginStart = left.toInt()
+            }
+            val r = trackH
+            track.background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadius = r
+                setColor(0x55FFFFFF)
+            }
+            thumb.background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadius = r
+                setColor(0xEEFFFFFF.toInt())
+            }
+            track.requestLayout()
+            thumb.requestLayout()
+        }
+        // Continuous follow — no post{} so it tracks the swipe without jumping at the end
+        thumb.translationX = maxTravel * frac
+
+        pageStripHideRunnable?.let { host.removeCallbacks(it) }
+        if (animateHide) {
+            val hide = Runnable {
+                host.animate()
+                    .alpha(0f)
+                    .setDuration(280)
+                    .withEndAction {
+                        host.visibility = View.INVISIBLE
+                        host.alpha = 0f
+                    }
+                    .start()
+            }
+            pageStripHideRunnable = hide
+            host.postDelayed(hide, 700L)
+        }
+    }
+
     private fun applyInteractivePageEffect(dx: Float) {
         val w = binding.desktopContainer.width.toFloat().coerceAtLeast(1f)
         val effect = if (isOverviewMode) "simple" else prefs.pageTransition
@@ -2187,6 +2581,7 @@ class HomeActivity : AppCompatActivity() {
         val inc = incomingPageLayer ?: return
         setLayerProgress(out, inc, progress, pageDelta, effect)
         updateWallpaperParallax(progress, pageDelta)
+        showPageStrip(currentPage + pageDelta * progress, animateHide = false)
     }
 
     private fun finishPageSwipe(dx: Float) {
@@ -2215,6 +2610,7 @@ class HomeActivity : AppCompatActivity() {
                         val p = va.animatedValue as Float
                         setLayerProgress(out, inc, p, dualTransitionDir, effect)
                         updateWallpaperParallax(p, dualTransitionDir)
+                        showPageStrip(currentPage + dualTransitionDir * p, animateHide = false)
                     }
                     anim.addListener(object : android.animation.AnimatorListenerAdapter() {
                         override fun onAnimationEnd(animation: android.animation.Animator) {
@@ -2309,6 +2705,7 @@ class HomeActivity : AppCompatActivity() {
             setLayerProgress(out, inc, p, pageDelta, effect)
             val pageFrac = origin + pageDelta * p
             applyWallpaperOffsetAt(pageFrac)
+            showPageStrip(pageFrac, animateHide = false)
         }
         anim.addListener(object : android.animation.AnimatorListenerAdapter() {
             override fun onAnimationEnd(animation: android.animation.Animator) {
@@ -8302,8 +8699,7 @@ class HomeActivity : AppCompatActivity() {
                 child.scaleX = 1f
                 child.scaleY = 1f
                 child.translationX = 0f
-                child.translationY = 0f
-                child.translationZ = 0f
+                    child.translationZ = 0f
                 child.alpha = 1f
                 child.setLayerType(View.LAYER_TYPE_NONE, null)
                 if (child is ViewGroup) {

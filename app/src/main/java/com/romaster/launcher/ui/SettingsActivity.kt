@@ -40,6 +40,9 @@ class SettingsActivity : AppCompatActivity() {
         "none" to "Ninguno",
         "simple" to "Simple",
         "cube" to "Cubo",
+        "hinge" to "Bisagra",
+        "swing" to "Swing",
+        "rotate" to "Rotar",
         "flip" to "Dar la vuelta",
         "flip_vertical" to "Dar la vuelta en vertical",
         "accordion" to "Acordeón",
@@ -418,6 +421,7 @@ class SettingsActivity : AppCompatActivity() {
             .setTitle("Efecto de desplazamiento")
             .setSingleChoiceItems(labels, current) { d, which ->
                 prefs.pageTransition = transitions[which].first
+                // legacy cleanup handled by getter path
                 dirtyLayout = true
                 rebuild(); d.dismiss()
             }
