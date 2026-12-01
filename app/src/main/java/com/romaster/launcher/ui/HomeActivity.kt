@@ -2494,8 +2494,9 @@ class HomeActivity : AppCompatActivity() {
         val thumb = pageStripThumb ?: return
         val density = resources.displayMetrics.density
         val screenW = resources.displayMetrics.widthPixels.toFloat()
-        // Nova-ish: ~1/N of the screen width for N pages
-        val trackW = (screenW / pages).coerceIn(screenW * 0.18f, screenW * 0.52f)
+        // Full-width track; thumb = track / pageCount (Nova-style indicator)
+        val hPad = 12f * density
+        val trackW = (screenW - hPad * 2f).coerceAtLeast(1f)
         val trackH = (2.2f * density).coerceAtLeast(2f)
         val thumbW = (trackW / pages).coerceAtLeast(8f * density)
         val maxTravel = (trackW - thumbW).coerceAtLeast(0f)
@@ -2651,9 +2652,10 @@ class HomeActivity : AppCompatActivity() {
         anim.addUpdateListener { va ->
             val p = va.animatedValue as Float
             setLayerProgress(out, inc, p, pageDelta, effect)
-            // Synced with page settle progress
+            // Same progress drives pages + page marker (inertia matches)
             val pageFrac = originPage + pageDelta * p
             applyWallpaperOffsetAt(pageFrac)
+            showPageStrip(pageFrac, animateHide = false)
         }
         anim.addListener(object : android.animation.AnimatorListenerAdapter() {
             override fun onAnimationEnd(animation: android.animation.Animator) {
