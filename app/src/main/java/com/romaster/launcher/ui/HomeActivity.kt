@@ -649,9 +649,8 @@ class HomeActivity : AppCompatActivity() {
                 (prefs.desktopDockGapDp * density).toInt().coerceAtLeast((2 * density).toInt())
             else -> (8 * density).toInt()
         }
-        if (overviewLayoutActive || isOverviewMode) {
-            bottomPad += (88 * density).toInt()
-        }
+        // Overview no longer grows bottomPad: changing metrics mid enter/exit
+        // reflowed the grid and caused the visible "jump". Chrome floats on homeRoot.
         if (container.paddingBottom != bottomPad) {
             container.setPadding(container.paddingLeft, container.paddingTop, container.paddingRight, bottomPad)
         }
@@ -8583,57 +8582,114 @@ class HomeActivity : AppCompatActivity() {
         overviewLayoutActive = true
         lastOverviewChromeAddPage = false
         binding.desktopContainer.animate().cancel()
+        binding.bottomBar.animate().cancel()
+        binding.btnOpenDrawer.animate().cancel()
         if (dualTransitionActive) clearDualLayers(keepIncoming = false)
-        // Start from full size so the zoom-out is visible
-        binding.desktopContainer.scaleX = 1f
-        binding.desktopContainer.scaleY = 1f
-        binding.desktopContainer.translationX = 0f
-        binding.desktopContainer.translationY = 0f
-        binding.desktopContainer.rotationY = 0f
-        binding.desktopContainer.rotationX = 0f
-        binding.desktopContainer.alpha = 1f
-        // Hide dock + drawer button so desktop expands
-        binding.bottomBar.visibility = View.GONE
-        binding.btnOpenDrawer.visibility = View.INVISIBLE
-        // Defer grid layout until overview bottomPad is applied (avoids corner drift)
-        fun applyOverviewLayout() {
-            if (!isOverviewMode) return
-            calculateMetrics()
-            renderDesktop()
-            // Don't snap scale here — let the animator own scaleX/Y
+
+        val dc = binding.desktopContainer
+        // Pivot on the real laid-out page so scale keeps aspect and bottom row stays inside
+        dc.pivotX = (dc.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels) / 2f
+        dc.pivotY = (dc.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels) / 2f
+        dc.scaleX = 1f
+        dc.scaleY = 1f
+        dc.translationX = 0f
+        dc.translationY = 0f
+        dc.rotationY = 0f
+        dc.rotationX = 0f
+        dc.alpha = 1f
+
+        // CRITICAL: never change bottomBar visibility / layout during overview.
+        // Only fade + slide it off-screen so desktopContainer height stays fixed
+        // (changing VISIBLE→INVISIBLE/GONE at the end was causing the bottom crop jump).
+        val bar = binding.bottomBar
+        bar.animate().cancel()
+        if (bar.visibility != View.VISIBLE) {
+            // If dock+drawer are both off the bar may be GONE — leave it; page is full-height
+            // and overviewPageScale() will zoom more aggressively.
+        } else {
+            bar.alpha = 1f
+            bar.translationY = 0f
         }
-        binding.homeRoot.requestLayout()
-        binding.desktopContainer.doOnLayout { applyOverviewLayout() }
-        binding.desktopContainer.post { applyOverviewLayout() }
-        binding.desktopContainer.postDelayed({ applyOverviewLayout() }, 48)
-        // Soft zoom-out with a gentle decaying overshoot (settles on 0.82)
+
+        ensureOverviewPageFrame(fadeIn = true)
+
         enableDesktopHardwareLayer(true)
-        binding.desktopContainer.animate()
-            .scaleX(0.82f)
-            .scaleY(0.82f)
-            .alpha(1f)
+        val enterMs = 420L
+        val targetScale = overviewPageScale()
+        val bounce = OvershootInterpolator(1.06f)
+        dc.animate()
+            .scaleX(targetScale)
+            .scaleY(targetScale)
             .translationX(0f)
             .translationY(0f)
             .rotationY(0f)
             .rotationX(0f)
-            .setDuration(420)
-            .setInterpolator(OvershootInterpolator(1.18f))
+            .alpha(1f)
+            .setDuration(enterMs)
+            .setInterpolator(bounce)
             .start()
-        // Subtle "depth" on the root: brief scale-up of the window content so the
-        // wallpaper area feels like it eases back (system wallpaper itself cannot
-        // be scaled; this parallax-style cue is what most launchers approximate).
+
+        // Dock / drawer chrome: fade + slide down off the screen (no layout change)
+        if (bar.visibility == View.VISIBLE) {
+            val slide = overviewBottomSlideY()
+            bar.animate()
+                .alpha(0f)
+                .translationY(slide)
+                .setDuration(enterMs - 40)
+                .setInterpolator(AccelerateInterpolator())
+                .start()
+        }
+
         binding.homeRoot.animate().cancel()
         binding.homeRoot.scaleX = 1f
         binding.homeRoot.scaleY = 1f
         binding.homeRoot.pivotX = binding.homeRoot.width / 2f
         binding.homeRoot.pivotY = binding.homeRoot.height / 2f
         binding.homeRoot.animate()
-            .scaleX(1.03f)
-            .scaleY(1.03f)
-            .setDuration(420)
-            .setInterpolator(DecelerateInterpolator(1.4f))
+            .scaleX(1.015f)
+            .scaleY(1.015f)
+            .setDuration(enterMs)
+            .setInterpolator(DecelerateInterpolator(1.3f))
             .start()
+
         showOverviewChrome()
+        binding.homeRoot.post {
+            for (i in 0 until binding.homeRoot.childCount) {
+                val c = binding.homeRoot.getChildAt(i) ?: continue
+                if (c.tag == "overview_chrome") {
+                    c.animate().cancel()
+                    c.alpha = 0f
+                    c.animate()
+                        .alpha(1f)
+                        .setDuration(enterMs - 40)
+                        .setInterpolator(DecelerateInterpolator())
+                        .start()
+                }
+            }
+        }
+    }
+
+    /**
+     * Scale so the page card fits between the top Home button and the bottom
+     * wallpaper/settings row. When the dock/drawer bar is absent the page is taller,
+     * so we zoom out more to avoid overlapping overview chrome.
+     */
+    private fun overviewPageScale(): Float {
+        val density = resources.displayMetrics.density
+        val screenH = resources.displayMetrics.heightPixels.toFloat().coerceAtLeast(1f)
+        val pageH = binding.desktopContainer.height.toFloat().coerceAtLeast(1f)
+        // Space reserved for overview chrome (home btn + wallpaper/settings)
+        val topChrome = 56f * density
+        val bottomChrome = 96f * density
+        val usable = (screenH - topChrome - bottomChrome).coerceAtLeast(screenH * 0.55f)
+        return (usable / pageH).coerceIn(0.68f, 0.84f)
+    }
+
+    private fun overviewBottomSlideY(): Float {
+        val bar = binding.bottomBar
+        val h = bar.height.takeIf { it > 0 }
+            ?: (120 * resources.displayMetrics.density).toInt()
+        return h.toFloat() + 32f * resources.displayMetrics.density
     }
 
     private fun exitOverviewMode() {
@@ -8645,44 +8701,121 @@ class HomeActivity : AppCompatActivity() {
         }
         if (dualTransitionActive) clearDualLayers(keepIncoming = false)
         binding.desktopContainer.setOnClickListener(null)
-        fadeOutOverviewChrome {
-            clearOverviewChrome()
-        }
-        // Keep bottomBar hidden + overview padding until zoom finishes so the page
-        // frame does not suddenly shrink vertically mid-animation.
-        binding.desktopContainer.animate().cancel()
-        binding.desktopContainer.animate()
-            .scaleX(1f)
-            .scaleY(1f)
-            .translationX(0f)
-            .translationY(0f)
-            .rotationY(0f)
-            .rotationX(0f)
-            .alpha(1f)
-            .setDuration(320)
-            .setInterpolator(DecelerateInterpolator(1.5f))
-            .withEndAction {
-                overviewLayoutActive = false
-                binding.bottomBar.visibility = View.VISIBLE
-                applyDrawerButtonVisibility()
-                applyBottomBarOrder()
-                resetDesktopTransforms()
-                enableDesktopHardwareLayer(false)
-                clearWidgetHardwareLayers()
-                binding.homeRoot.requestLayout()
-                binding.desktopContainer.post {
-                    calculateMetrics()
-                    renderDesktop()
-                    renderDock()
+
+        val dc = binding.desktopContainer
+        dc.pivotX = (dc.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels) / 2f
+        dc.pivotY = (dc.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels) / 2f
+
+        val exitMs = 420L
+        // 1) Frame + chrome out first
+        fadeOutOverviewChrome { clearOverviewChrome() }
+        fadeOutOverviewPageFrame {
+            // 2) Zoom page back with mild bounce
+            dc.animate().cancel()
+            dc.animate()
+                .scaleX(1f)
+                .scaleY(1f)
+                .translationX(0f)
+                .translationY(0f)
+                .rotationY(0f)
+                .rotationX(0f)
+                .alpha(1f)
+                .setDuration(exitMs)
+                .setInterpolator(OvershootInterpolator(1.06f))
+                .withEndAction {
+                    overviewLayoutActive = false
+                    resetDesktopTransforms()
+                    enableDesktopHardwareLayer(false)
+                    clearWidgetHardwareLayers()
+                    // Ensure drawer button visibility matches prefs (no layout jump mid-anim)
+                    applyDrawerButtonVisibility()
                 }
+                .start()
+
+            // 3) Dock returns from below with the same bounce-from-bottom as unlock
+            val bar = binding.bottomBar
+            bar.animate().cancel()
+            if (bar.visibility == View.VISIBLE || prefs.showDock || prefs.showDrawerButton) {
+                // Keep layout slot; animate from off-screen below
+                if (bar.visibility != View.VISIBLE && (prefs.showDock || prefs.showDrawerButton)) {
+                    bar.visibility = View.VISIBLE
+                }
+                bar.alpha = 0f
+                if (bar.translationY == 0f) bar.translationY = overviewBottomSlideY()
+                bar.animate()
+                    .alpha(1f)
+                    .translationY(0f)
+                    .setDuration(700L)
+                    .setInterpolator(android.view.animation.BounceInterpolator())
+                    .start()
             }
-            .start()
-        binding.homeRoot.animate().cancel()
-        binding.homeRoot.animate()
-            .scaleX(1f)
-            .scaleY(1f)
-            .setDuration(320)
-            .setInterpolator(DecelerateInterpolator(1.5f))
+            applyDrawerButtonVisibility()
+            if (binding.btnOpenDrawer.visibility == View.VISIBLE) {
+                binding.btnOpenDrawer.alpha = 1f
+            }
+
+            binding.homeRoot.animate().cancel()
+            binding.homeRoot.animate()
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(exitMs)
+                .setInterpolator(DecelerateInterpolator(1.4f))
+                .start()
+        }
+    }
+
+    private fun findOverviewPageFrame(): View? {
+        val container = binding.desktopContainer
+        for (i in 0 until container.childCount) {
+            val c = container.getChildAt(i)
+            if (c?.tag == "page_frame") return c
+        }
+        return null
+    }
+
+    /** Ensure the rounded page frame exists as first child (scales with desktopContainer). */
+    private fun ensureOverviewPageFrame(fadeIn: Boolean) {
+        val container = binding.desktopContainer
+        var frame = findOverviewPageFrame()
+        if (frame == null) {
+            frame = createPageFrame()
+            container.addView(
+                frame,
+                0,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+        }
+        frame.animate().cancel()
+        if (fadeIn) {
+            frame.alpha = 0f
+            frame.animate()
+                .alpha(1f)
+                .setDuration(280L)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
+        } else {
+            frame.alpha = 1f
+        }
+    }
+
+    private fun fadeOutOverviewPageFrame(onEnd: () -> Unit) {
+        val frame = findOverviewPageFrame()
+        if (frame == null) {
+            onEnd()
+            return
+        }
+        frame.animate().cancel()
+        frame.animate()
+            .alpha(0f)
+            .setDuration(130L)
+            .setInterpolator(AccelerateInterpolator())
+            .withEndAction {
+                try { binding.desktopContainer.removeView(frame) } catch (_: Exception) {}
+                onEnd()
+            }
             .start()
     }
 
