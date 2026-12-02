@@ -29,7 +29,11 @@ class HomeLayoutRepository(context: Context) {
                 put("isWidgetStack", item.isWidgetStack)
                 put("stackSwipeVertical", item.stackSwipeVertical)
                 put("stackCurrentPage", item.stackCurrentPage)
+                put("stackTransition", item.stackTransition)
                 put("isGifWidget", item.isGifWidget)
+                put("isDrawerShortcut", item.isDrawerShortcut)
+                put("drawerIconPath", item.drawerIconPath)
+                put("drawerClickAnim", item.drawerClickAnim)
                 put("gifPath", item.gifPath)
                 put("gifAspectMode", item.gifAspectMode)
                 put("zOrder", item.zOrder)
@@ -125,7 +129,11 @@ class HomeLayoutRepository(context: Context) {
                         stackMembers = stackMembers,
                         stackSwipeVertical = obj.optBoolean("stackSwipeVertical", true),
                         stackCurrentPage = obj.optInt("stackCurrentPage", 0),
+                        stackTransition = obj.optString("stackTransition", "simple"),
                         isGifWidget = obj.optBoolean("isGifWidget", false),
+                        isDrawerShortcut = obj.optBoolean("isDrawerShortcut", false),
+                        drawerIconPath = obj.optString("drawerIconPath", ""),
+                        drawerClickAnim = obj.optString("drawerClickAnim", ""),
                         gifPath = obj.optString("gifPath", ""),
                         gifAspectMode = obj.optString("gifAspectMode", "fit"),
                         zOrder = obj.optInt("zOrder", 0),

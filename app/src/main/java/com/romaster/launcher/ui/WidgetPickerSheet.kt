@@ -42,7 +42,11 @@ class WidgetPickerSheet(
     /** Tap to place the animated GIF widget (2×2). */
     private val onPickGif: (() -> Unit)? = null,
     /** Long-press drag of the GIF widget entry. */
-    private val onLongPressDragGif: ((spanX: Int, spanY: Int, event: MotionEvent) -> Unit)? = null
+    private val onLongPressDragGif: ((spanX: Int, spanY: Int, event: MotionEvent) -> Unit)? = null,
+    /** Tap to place the App Drawer shortcut icon (1×1). */
+    private val onPickDrawer: (() -> Unit)? = null,
+    /** Long-press drag of the App Drawer shortcut onto desktop/dock. */
+    private val onLongPressDragDrawer: ((spanX: Int, spanY: Int, event: MotionEvent) -> Unit)? = null
 ) {
     private data class Entry(
         val info: AppWidgetProviderInfo,
@@ -119,8 +123,8 @@ class WidgetPickerSheet(
             val q = filter.trim().lowercase()
 
             // ── Romaster Widgets (always first, collapsed like other groups) ──
-            if ((onPickStack != null || onPickGif != null) && (q.isEmpty() || q.contains("pila") ||
-                    q.contains("stack") || q.contains("romaster") || q.contains("gif")))
+            if ((onPickStack != null || onPickGif != null || onPickDrawer != null) && (q.isEmpty() || q.contains("pila") ||
+                    q.contains("stack") || q.contains("romaster") || q.contains("gif") || q.contains("caj") || q.contains("drawer") || q.contains("apps")))
             {
                 var romExpanded = q.isNotEmpty()
                 val romHeader = makeRomasterHeader(density, romExpanded)
@@ -150,6 +154,15 @@ class WidgetPickerSheet(
                             marginStart = (6 * density).toInt()
                         }
                         romRow.addView(gif)
+                    }
+                }
+                if (onPickDrawer != null || onLongPressDragDrawer != null) {
+                    if (q.isEmpty() || q.contains("caj") || q.contains("drawer") || q.contains("apps") || q.contains("romaster")) {
+                        val drawer = makeDrawerEntry(density)
+                        drawer.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            marginStart = (6 * density).toInt()
+                        }
+                        romRow.addView(drawer)
                     }
                 }
                 romBody.addView(romRow)
@@ -372,6 +385,61 @@ class WidgetPickerSheet(
         root.setOnClickListener { onPickGif?.invoke() }
         attachLongPressDrag(root, 2, 2) { sx, sy, ev ->
             onLongPressDragGif?.invoke(sx, sy, ev)
+        }
+        return root
+    }
+
+
+    private fun makeDrawerEntry(density: Float): View {
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding((8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt())
+            isClickable = true
+            isFocusable = true
+        }
+        val preview = FrameLayout(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (88 * density).toInt()
+            )
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 12f * density
+                setColor(0xFF1A3A4A.toInt())
+            }
+            val icon = ImageView(context).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    (48 * density).toInt(),
+                    (48 * density).toInt(),
+                    Gravity.CENTER
+                )
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                try {
+                    setImageResource(com.romaster.launcher.R.drawable.ic_apps)
+                } catch (_: Exception) {
+                }
+                setColorFilter(0xCCFFFFFF.toInt())
+            }
+            addView(icon)
+        }
+        root.addView(preview)
+        root.addView(TextView(context).apply {
+            text = "Cajón de apps"
+            setTextColor(0xFFE0E0E0.toInt())
+            textSize = 12f
+            gravity = Gravity.CENTER
+            maxLines = 2
+            setPadding(0, (6 * density).toInt(), 0, 0)
+        })
+        root.addView(TextView(context).apply {
+            text = "1 × 1"
+            setTextColor(0xFF888888.toInt())
+            textSize = 11f
+            gravity = Gravity.CENTER
+        })
+        root.setOnClickListener { onPickDrawer?.invoke() }
+        attachLongPressDrag(root, 1, 1) { sx, sy, ev ->
+            onLongPressDragDrawer?.invoke(sx, sy, ev)
         }
         return root
     }

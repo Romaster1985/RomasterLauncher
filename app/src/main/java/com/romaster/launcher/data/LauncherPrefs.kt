@@ -80,6 +80,27 @@ class LauncherPrefs(context: Context) {
             prefs.edit().putBoolean("show_drawer_button", value).apply()
         }
 
+    /** "swipe" = open drawer with swipe-up; "icon" = placeable drawer shortcut. */
+    var drawerOpenMode: String
+        get() {
+            val stored = prefs.getString("drawer_open_mode", null)
+            if (stored == "swipe" || stored == "icon") return stored
+            // Migrate from legacy bottom-bar button pref
+            return if (prefs.getBoolean("show_drawer_button", true)) "swipe" else "icon"
+        }
+        set(value) {
+            val v = if (value == "icon") "icon" else "swipe"
+            prefs.edit().putString("drawer_open_mode", v).apply()
+            // Bottom-bar button is retired (Nova-style placeable icon)
+            prefs.edit().putBoolean("show_drawer_button", false).apply()
+        }
+
+    /** One-shot: HomeActivity should open drawer on the widgets tab. */
+    var pendingOpenDrawerWidgets: Boolean
+        get() = prefs.getBoolean("pending_open_drawer_widgets", false)
+        set(value) { prefs.edit().putBoolean("pending_open_drawer_widgets", value).apply() }
+
+
     var showDock: Boolean
         get() = prefs.getBoolean("show_dock", false)
         set(value) {
@@ -262,6 +283,7 @@ class LauncherPrefs(context: Context) {
             put("pageCount", pageCount)
             put("defaultPage", defaultPage)
             put("showDrawerButton", showDrawerButton)
+            put("drawerOpenMode", drawerOpenMode)
             put("showDock", showDock)
             put("dockAboveDrawerButton", dockAboveDrawerButton)
             put("dockGlassBorder", dockGlassBorder)
@@ -274,6 +296,9 @@ class LauncherPrefs(context: Context) {
             put("folderColumns", folderColumns)
             put("folderRows", folderRows)
             put("hiddenPackages", JSONArray(getHiddenPackages().toList()))
+            put("liveWallpaperAsset", liveWallpaperAsset)
+            put("recentWallpaperPaths", JSONArray(recentWallpaperPaths))
+            put("defaultWallpaperApplied", defaultWallpaperApplied)
         }
     }
 
@@ -290,6 +315,7 @@ class LauncherPrefs(context: Context) {
         if (obj.has("pageCount")) pageCount = obj.getInt("pageCount")
         if (obj.has("defaultPage")) defaultPage = obj.getInt("defaultPage")
         if (obj.has("showDrawerButton")) showDrawerButton = obj.getBoolean("showDrawerButton")
+        if (obj.has("drawerOpenMode")) drawerOpenMode = obj.getString("drawerOpenMode")
         if (obj.has("showDock")) showDock = obj.getBoolean("showDock")
         if (obj.has("dockAboveDrawerButton")) dockAboveDrawerButton = obj.getBoolean("dockAboveDrawerButton")
         if (obj.has("dockGlassBorder")) dockGlassBorder = obj.getBoolean("dockGlassBorder")
@@ -309,6 +335,14 @@ class LauncherPrefs(context: Context) {
             setHiddenPackages(set)
         }
         if (obj.has("wallpaperScroll")) wallpaperScroll = obj.getString("wallpaperScroll")
+        if (obj.has("liveWallpaperAsset")) liveWallpaperAsset = obj.getString("liveWallpaperAsset")
+        if (obj.has("recentWallpaperPaths")) {
+            val arr = obj.getJSONArray("recentWallpaperPaths")
+            val list = mutableListOf<String>()
+            for (i in 0 until arr.length()) list.add(arr.getString(i))
+            recentWallpaperPaths = list
+        }
+        if (obj.has("defaultWallpaperApplied")) defaultWallpaperApplied = obj.getBoolean("defaultWallpaperApplied")
         // Always force HomeActivity to pick up restored layout/settings
         pendingHomeReload = true
     }
