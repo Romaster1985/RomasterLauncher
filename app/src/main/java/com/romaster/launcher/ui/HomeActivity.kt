@@ -59,6 +59,8 @@ import com.romaster.launcher.data.ReactionJson
 import com.romaster.launcher.data.ReactionRecipe
 import com.romaster.launcher.data.TriggerKind
 import com.romaster.launcher.data.BuiltInWallpapers
+import com.romaster.launcher.data.DefaultHomeLayout
+import com.romaster.launcher.data.SmartFolders
 import com.romaster.launcher.data.DrawerGroupStore
 import com.romaster.launcher.databinding.ActivityHomeBinding
 import kotlinx.coroutines.Dispatchers
@@ -86,9 +88,12 @@ class HomeActivity : AppCompatActivity() {
     private var pendingDragWidgetInfo: AppWidgetProviderInfo? = null
     private var pendingDragSpanX = 1
     private var pendingDragSpanY = 1
-    /** "stack" | "gif" when dragging a Romaster custom widget from the picker */
+    /** "stack" | "gif" | "drawer" when dragging a Romaster custom item from the picker */
     private var pendingDragCustomType: String? = null
     private var pendingGifItemId: String? = null
+    private var pendingDrawerIconItemId: String? = null
+    /** Full-screen overlay used for Nova-style drawer shortcut placement (same window as home). */
+    private var drawerPlacementOverlay: View? = null
     private var resizingWidgetId: String? = null
     private var widgetResizeFrame: FrameLayout? = null
     private lateinit var drawerGroupStore: DrawerGroupStore
@@ -351,6 +356,41 @@ class HomeActivity : AppCompatActivity() {
         }
     }
 
+
+    private val pickDrawerIconLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        val itemId = pendingDrawerIconItemId
+        pendingDrawerIconItemId = null
+        if (uri == null || itemId == null) return@registerForActivityResult
+        val item = homeItems.find { it.id == itemId && it.isDrawerShortcut }
+            ?: dockItems.find { it.id == itemId && it.isDrawerShortcut }
+            ?: return@registerForActivityResult
+        try {
+            try {
+                contentResolver.takePersistableUriPermission(
+                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: Exception) {}
+            val dest = copyDrawerIconToFiles(itemId, uri) ?: run {
+                Toast.makeText(this, "No se pudo cargar el icono", Toast.LENGTH_SHORT).show()
+                return@registerForActivityResult
+            }
+            val prev = item.drawerIconPath
+            item.drawerIconPath = dest.absolutePath
+            if (prev.startsWith("/") && prev != item.drawerIconPath) {
+                try { File(prev).delete() } catch (_: Exception) {}
+            }
+            saveAllItems()
+            renderDesktop()
+            renderDock()
+            Toast.makeText(this, "Icono actualizado", Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            FileLogger.e("DrawerIcon", "pick failed", e)
+            Toast.makeText(this, "Error al cargar el icono", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private val configureWidgetLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -512,11 +552,37 @@ class HomeActivity : AppCompatActivity() {
         }
     }
 
+    private fun seedDefaultLayoutIfNeeded() {
+        if (prefs.defaultLayoutSeeded) return
+        if (homeItems.isNotEmpty() || dockItems.isNotEmpty()) {
+            prefs.defaultLayoutSeeded = true
+            return
+        }
+        if (allApps.isEmpty()) return
+        val seeded = DefaultHomeLayout.build(allApps)
+        if (seeded.isEmpty()) return
+        homeItems = seeded.filter { !it.isDock }.toMutableList()
+        dockItems = seeded.filter { it.isDock }.toMutableList()
+        prefs.defaultLayoutSeeded = true
+        prefs.showDock = true
+        if (prefs.drawerOpenMode != "icon") {
+            // Keep user choice if they already changed it; only force on pure first run
+        }
+        try { homeRepo.saveItems(homeItems + dockItems) } catch (_: Exception) {}
+        // Ensure at least 2 pages for settings icon on page 1
+        if (prefs.pageCount < 2) prefs.pageCount = 2
+    }
+
     private fun loadData() {
         lifecycleScope.launch {
             // ── 1) Layout from disk (same source as backup) — UI thread after IO ──
-            val allItems = withContext(Dispatchers.IO) {
+            var allItems = withContext(Dispatchers.IO) {
                 try { homeRepo.loadItems() } catch (_: Exception) { emptyList() }
+            }
+            // First install: empty layout → seed Google folder, dock, settings, clock
+            if (allItems.isEmpty() && !prefs.defaultLayoutSeeded) {
+                // Wait until apps are loaded below; mark pending and seed after apps
+                // (handled after allApps is populated)
             }
             homeItems = allItems.filter { !it.isDock }.toMutableList()
             dockItems = allItems.filter { it.isDock }.toMutableList()
@@ -580,6 +646,8 @@ class HomeActivity : AppCompatActivity() {
                 allApps = list
                 paintGeneration++
                 val gen = paintGeneration
+                // First install: seed Google folder, dock icons, settings, clock
+                try { seedDefaultLayoutIfNeeded() } catch (_: Exception) {}
                 if (allApps.isNotEmpty()) {
                     try { pruneAllFolders() } catch (_: Exception) {}
                 }
@@ -589,6 +657,8 @@ class HomeActivity : AppCompatActivity() {
                 // Debounce: only the latest generation paints (phase-2 wins over phase-1)
                 withContext(Dispatchers.Main) {
                     if (gen != paintGeneration) return@withContext
+                    // Dock may have been enabled by seed — reflect visibility
+                    if (prefs.showDock) binding.dockArea.visibility = View.VISIBLE
                     desktopNeedsFullRender = true
                     calculateMetrics()
                     renderDesktop()
@@ -832,6 +902,22 @@ class HomeActivity : AppCompatActivity() {
                     container.addView(gv)
                     positionWidget(gv, item)
                 }
+                item.isClockWidget -> {
+                    if (!item.freePlacement && clampItemToGrid(item)) needSaveClamp = true
+                    val cv = createClockWidgetView(item) ?: continue
+                    val rect = if (item.freePlacement) {
+                        val fb = gridRect(item.cellX, item.cellY, item.spanX.coerceAtLeast(1), item.spanY.coerceAtLeast(1))
+                        android.graphics.Rect(0, 0,
+                            (if (item.freeW > 0) item.freeW else fb.width()).coerceAtLeast(1),
+                            (if (item.freeH > 0) item.freeH else fb.height()).coerceAtLeast(1))
+                    } else {
+                        gridRect(item.cellX, item.cellY, item.spanX, item.spanY)
+                    }
+                    cv.layoutParams = FrameLayout.LayoutParams(rect.width().coerceAtLeast(1), rect.height().coerceAtLeast(1))
+                    positionWidget(cv, item)
+                    container.addView(cv)
+                    positionWidget(cv, item)
+                }
                 item.isWidget -> {
                     if (!item.freePlacement && clampItemToGrid(item)) needSaveClamp = true
                     val wv = createWidgetView(item) ?: continue
@@ -850,6 +936,11 @@ class HomeActivity : AppCompatActivity() {
                     positionWidget(wv, item)
                     container.addView(wv)
                     positionWidget(wv, item)
+                }
+                item.isDrawerShortcut -> {
+                    val iconView = createDrawerShortcutView(item, forDock = false)
+                    positionIcon(iconView, item.cellX, item.cellY)
+                    container.addView(iconView)
                 }
                 item.isFolder -> {
                     val iconView = createFolderIconView(item)
@@ -1343,6 +1434,22 @@ class HomeActivity : AppCompatActivity() {
                 onLongPressDragGif = { sx, sy, event ->
                     closeDrawerAnimated()
                     startCustomWidgetDragFromPicker("gif", sx, sy, event)
+                },
+                onPickClock = {
+                    closeDrawerAnimated()
+                    placeClockWidget()
+                },
+                onLongPressDragClock = { sx, sy, event ->
+                    closeDrawerAnimated()
+                    startCustomWidgetDragFromPicker("clock", sx, sy, event)
+                },
+                onPickDrawer = {
+                    closeDrawerAnimated()
+                    placeDrawerShortcut()
+                },
+                onLongPressDragDrawer = { sx, sy, event ->
+                    closeDrawerAnimated()
+                    startCustomWidgetDragFromPicker("drawer", sx, sy, event)
                 }
             )
             picker.attachTo(host)
@@ -1384,6 +1491,188 @@ class HomeActivity : AppCompatActivity() {
         binding.drawerPanel.translationY = ty
         binding.drawerPanel.alpha = drawerOpenAmount(ty)
     }
+
+
+    /** Settings chose "Ícono" mode → show Nova-style long-press-to-place dialog. */
+    private fun maybeOpenDrawerWidgetsFromSettings() {
+        if (!prefs.pendingOpenDrawerWidgets) return
+        prefs.pendingOpenDrawerWidgets = false
+        binding.homeRoot.post {
+            if (isOverviewMode) exitOverviewMode()
+            showDrawerShortcutPlacementDialog()
+        }
+    }
+
+    /**
+     * Nova-style: dialog with the drawer icon; long-press starts a drag onto desktop/dock.
+     */
+
+    private fun showDrawerShortcutPlacementDialog() {
+        // Remove any previous overlay
+        (drawerPlacementOverlay?.parent as? ViewGroup)?.removeView(drawerPlacementOverlay)
+        drawerPlacementOverlay = null
+
+        val density = resources.displayMetrics.density
+        val overlay = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(0x99000000.toInt())
+            isClickable = true
+            elevation = 100f * density
+        }
+        val pad = (24 * density).toInt()
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(pad, pad, pad, pad)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 16f * density
+                setColor(0xFF1E1E1E.toInt())
+            }
+            val w = (300 * density).toInt()
+            layoutParams = FrameLayout.LayoutParams(w, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER)
+        }
+        card.addView(TextView(this).apply {
+            text = "Romaster Launcher"
+            textSize = 20f
+            setTextColor(0xFFFFFFFF.toInt())
+            gravity = Gravity.CENTER
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        })
+        card.addView(TextView(this).apply {
+            text = "Mantén pulsado el acceso directo para moverlo a la pantalla de inicio o al dock"
+            textSize = 14f
+            setTextColor(0xFFB0BEC5.toInt())
+            gravity = Gravity.CENTER
+            setPadding(0, (12 * density).toInt(), 0, (20 * density).toInt())
+        })
+        val iconSize = (72 * density).toInt()
+        val iconHost = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(iconSize + (24 * density).toInt(), iconSize + (24 * density).toInt()).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 18f * density
+                setColor(0xFF2A2A2A.toInt())
+            }
+        }
+        val iconView = ImageView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(iconSize, iconSize, Gravity.CENTER)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            try { setImageResource(R.drawable.ic_apps) } catch (_: Exception) {}
+            setColorFilter(0xFFFFFFFF.toInt())
+            isClickable = true
+            isFocusable = true
+        }
+        iconHost.addView(iconView)
+        card.addView(iconHost)
+        card.addView(TextView(this).apply {
+            text = "Cajón de aplicaciones"
+            textSize = 14f
+            setTextColor(0xFFE0E0E0.toInt())
+            gravity = Gravity.CENTER
+            setPadding(0, (10 * density).toInt(), 0, 0)
+        })
+        card.addView(TextView(this).apply {
+            text = "Acceso directo"
+            textSize = 12f
+            setTextColor(0xFF4DB6AC.toInt())
+            gravity = Gravity.CENTER
+        })
+        val cancelBtn = TextView(this).apply {
+            text = "CANCELAR"
+            textSize = 14f
+            setTextColor(0xFF90CAF9.toInt())
+            gravity = Gravity.END
+            setPadding(0, (20 * density).toInt(), (8 * density).toInt(), 0)
+            setOnClickListener {
+                (overlay.parent as? ViewGroup)?.removeView(overlay)
+                if (drawerPlacementOverlay === overlay) drawerPlacementOverlay = null
+            }
+        }
+        card.addView(cancelBtn)
+        overlay.addView(card)
+        (binding.homeRoot as ViewGroup).addView(overlay)
+        drawerPlacementOverlay = overlay
+
+        // Long-press stays on this same-window overlay so MOVE events continue after the card hides.
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+        val longTimeout = ViewConfiguration.getLongPressTimeout().toLong()
+        var downX = 0f
+        var downY = 0f
+        var armed = false
+        var dragStarted = false
+        var lastEv: MotionEvent? = null
+        val arm = Runnable {
+            if (dragStarted) return@Runnable
+            armed = true
+            try { iconView.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS) } catch (_: Exception) {}
+            // Hide UI but keep overlay as touch target so the pointer stream is not cancelled
+            card.visibility = View.INVISIBLE
+            overlay.setBackgroundColor(0x00000000)
+            val seed = lastEv
+            if (seed != null) {
+                startCustomWidgetDragFromPicker("drawer", 1, 1, seed)
+                dragStarted = true
+                moveDragShadow(seed.rawX, seed.rawY)
+                updateDropHighlight(seed.rawX, seed.rawY)
+            }
+        }
+        iconView.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.rawX
+                    downY = ev.rawY
+                    armed = false
+                    dragStarted = false
+                    lastEv?.recycle()
+                    lastEv = MotionEvent.obtain(ev)
+                    v.handler?.postDelayed(arm, longTimeout)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    lastEv?.recycle()
+                    lastEv = MotionEvent.obtain(ev)
+                    val dist = hypot((ev.rawX - downX).toDouble(), (ev.rawY - downY).toDouble()).toFloat()
+                    if (!armed && dist > touchSlop) {
+                        v.handler?.removeCallbacks(arm)
+                    }
+                    if (dragStarted || armed) {
+                        if (!dragStarted && armed) {
+                            // arm runnable may still be pending; force start
+                            v.handler?.removeCallbacks(arm)
+                            if (!dragStarted) arm.run()
+                        }
+                        moveDragShadow(ev.rawX, ev.rawY)
+                        updateDropHighlight(ev.rawX, ev.rawY)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.handler?.removeCallbacks(arm)
+                    if (dragStarted) {
+                        endDrag(ev.rawX, ev.rawY)
+                    }
+                    (overlay.parent as? ViewGroup)?.removeView(overlay)
+                    if (drawerPlacementOverlay === overlay) drawerPlacementOverlay = null
+                    lastEv?.recycle()
+                    lastEv = null
+                    true
+                }
+                else -> false
+            }
+        }
+        // Taps outside card cancel
+        overlay.setOnClickListener {
+            if (!dragStarted && !armed) {
+                (overlay.parent as? ViewGroup)?.removeView(overlay)
+                if (drawerPlacementOverlay === overlay) drawerPlacementOverlay = null
+            }
+        }
+    }
+
 
     private fun openDrawerAnimated() {
         // Cold-start: drawer may open before phase-2 icons; always bind current list
@@ -1744,7 +2033,7 @@ class HomeActivity : AppCompatActivity() {
                             if (!isDrawerOpen && dy > touchSlop * 4 && abs(dy) > abs(dx) * 1.5f) {
                                 openNotificationShade()
                                 drawerTouchStartY = ev.rawY
-                            } else if (!isDrawerOpen && dy < -touchSlop * 2 && abs(dy) > abs(dx)) {
+                            } else if (!isDrawerOpen && canSwipeOpenDrawer() && dy < -touchSlop * 2 && abs(dy) > abs(dx)) {
                                 startDrawerGesture(opening = true)
                             } else if (isDrawerOpen && dy > touchSlop && abs(dy) > abs(dx)) {
                                 val atTop = if (drawerShowingWidgets) {
@@ -2037,6 +2326,11 @@ class HomeActivity : AppCompatActivity() {
         }
         for (item in icons) {
             when {
+                item.isDrawerShortcut -> {
+                    val iconView = createDrawerShortcutView(item, forDock = false)
+                    positionIcon(iconView, item.cellX, item.cellY)
+                    layer.addView(iconView)
+                }
                 item.isFolder -> {
                     val iconView = createFolderIconView(item)
                     positionIcon(iconView, item.cellX, item.cellY)
@@ -2063,6 +2357,11 @@ class HomeActivity : AppCompatActivity() {
                         val gv = createGifWidgetView(item) ?: continue
                         positionWidget(gv, item)
                         layer.addView(gv)
+                    }
+                    item.isClockWidget -> {
+                        val cv = createClockWidgetView(item) ?: continue
+                        positionWidget(cv, item)
+                        layer.addView(cv)
                     }
                     item.isWidget -> {
                         val wv = createWidgetView(item) ?: continue
@@ -2305,6 +2604,22 @@ class HomeActivity : AppCompatActivity() {
                 incoming.alpha = p
                 outgoing.translationX = 0f
                 incoming.translationX = 0f
+                outgoing.rotationY = 0f
+                incoming.rotationY = 0f
+            }
+            // Ampliar y desvanecer + traslación: mismo scale/alpha que zoom_fade
+            // pero con desplazamiento en X según dirección (como en la pila de widgets).
+            "zoom_fade_slide" -> {
+                outgoing.scaleX = baseScale * (1f - p * 0.3f)
+                outgoing.scaleY = baseScale * (1f - p * 0.3f)
+                incoming.scaleX = baseScale * (0.7f + p * 0.3f)
+                incoming.scaleY = baseScale * (0.7f + p * 0.3f)
+                outgoing.alpha = 1f - p
+                incoming.alpha = p
+                // sign: next → -1 (sale a la izquierda), prev → +1 (sale a la derecha)
+                val amount = 0.4f
+                outgoing.translationX = sign * w * amount * p
+                incoming.translationX = sign * w * amount * (p - 1f)
                 outgoing.rotationY = 0f
                 incoming.rotationY = 0f
             }
@@ -2987,7 +3302,7 @@ class HomeActivity : AppCompatActivity() {
         dragStartRawY = event.rawY
         sourceView.visibility = View.INVISIBLE
 
-        dragShadow = createDragShadow(app)
+        dragShadow = if (item.isDrawerShortcut) createDrawerDragShadow(item) else createDragShadow(app)
         (binding.homeRoot as ViewGroup).addView(dragShadow)
         dragShadow?.scaleX = 1.14f
         dragShadow?.scaleY = 1.14f
@@ -3008,6 +3323,22 @@ class HomeActivity : AppCompatActivity() {
             scaleX = 1f
             scaleY = 1f
             elevation = 28f
+            alpha = 0.95f
+        }
+    }
+
+    private fun createDrawerDragShadow(item: HomeItem? = null): View {
+        val density = resources.displayMetrics.density
+        val size = if (desktopIconPx > 0) desktopIconPx else (56 * density).toInt()
+        return ImageView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(size, size)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            val dr = if (item != null) loadDrawerShortcutDrawable(item)
+            else try { getDrawable(R.drawable.ic_apps) } catch (_: Exception) { null }
+            setImageDrawable(dr)
+            if (item == null || item.drawerIconPath.isBlank()) setColorFilter(0xFFFFFFFF.toInt())
+            else clearColorFilter()
+            elevation = 16f * density
             alpha = 0.95f
         }
     }
@@ -3133,7 +3464,33 @@ class HomeActivity : AppCompatActivity() {
             val inDock = rawY >= dockLoc[1] - 40 &&
                 rawY <= dockLoc[1] + binding.dockArea.height + 40
             if (inDock) {
+                // Placeable drawer shortcut dropped on the dock
+                if (pendingDragCustomType == "drawer") {
+                    pendingDragCustomType = null
+                    val insertAt = dockDropIndex(rawX)
+                    placeDrawerShortcutOnDock(insertAt)
+                    cleanupDrag()
+                    return
+                }
                 draggingHomeItem?.let { item ->
+                    // Moving an existing drawer shortcut onto the dock
+                    if (item.isDrawerShortcut) {
+                        homeItems.removeAll { it.id == item.id }
+                        dockItems.removeAll { it.id == item.id }
+                        val insertAt = dockDropIndex(rawX)
+                        item.isDock = true
+                        item.screen = 0
+                        item.cellY = 0
+                        val at = insertAt.coerceIn(0, dockItems.size)
+                        dockItems.add(at, item)
+                        dockItems.forEachIndexed { idx, hi -> hi.cellX = idx }
+                        pendingDockRestore = null
+                        saveAllItems()
+                        cleanupDrag()
+                        renderDesktop()
+                        renderDock()
+                        return
+                    }
                     homeItems.removeAll { it.id == item.id }
                 }
                 pendingDockRestore = null
@@ -3160,6 +3517,8 @@ class HomeActivity : AppCompatActivity() {
             when (customType) {
                 "stack" -> placeEmptyWidgetStackAt(cellX, cellY, sx, sy)
                 "gif" -> placeGifWidgetAt(cellX, cellY, sx, sy, openPicker = true)
+                "clock" -> placeClockWidgetAt(cellX, cellY, sx, sy)
+                "drawer" -> placeDrawerShortcutAt(cellX, cellY)
             }
             return
         }
@@ -3192,6 +3551,22 @@ class HomeActivity : AppCompatActivity() {
             existingItem.cellX = cellX
             existingItem.cellY = cellY
             existingItem.screen = currentPage
+            saveAllItems()
+        } else if (existingItem != null && existingItem.isDrawerShortcut) {
+            // Move drawer shortcut across pages / from dock → desktop
+            if (isCellOccupied(cellX, cellY, excludeId = existingItem.id)) {
+                val free = findNearestFreeCell(cellX, cellY, excludeId = existingItem.id)
+                if (free != null) { cellX = free.x; cellY = free.y }
+                else { cellX = existingItem.cellX; cellY = existingItem.cellY }
+            }
+            existingItem.cellX = cellX
+            existingItem.cellY = cellY
+            existingItem.screen = currentPage
+            existingItem.isDock = false
+            dockItems.removeAll { it.id == existingItem.id }
+            homeItems.removeAll { it.id == existingItem.id }
+            homeItems.add(existingItem)
+            pendingDockRestore = null
             saveAllItems()
         } else if (existingItem != null && existingItem.isAnyWidget) {
             existingItem.screen = currentPage
@@ -3406,15 +3781,12 @@ class HomeActivity : AppCompatActivity() {
         // Apps already inside a drawer group must not appear loose in the drawer
         val groupedKeys = groups.flatMap { g ->
             g.members.map { "${it.packageName}/${it.activityName}" }
-        }.toSet()
-        val visible = apps.filter {
-            it.packageName !in hidden &&
-                "${it.packageName}/${it.activityName}" !in groupedKeys
-        }
-        val groupRows = groups.map { g ->
-            // Build tiny preview mosaic for the group
+        }.toMutableSet()
+        val groupRows = mutableListOf<AppIconAdapter.Row.Group>()
+        val size = if (drawerIconPx > 0) drawerIconPx else (52 * resources.displayMetrics.density).toInt()
+        // User-defined groups first
+        for (g in groups) {
             val previewMembers = g.members.take(4)
-            val size = if (drawerIconPx > 0) drawerIconPx else (52 * resources.displayMetrics.density).toInt()
             val fakeFolder = HomeItem(
                 id = g.id,
                 packageName = "",
@@ -3426,12 +3798,66 @@ class HomeActivity : AppCompatActivity() {
                 folderMembers = previewMembers.toMutableList()
             )
             val icon = createFolderPreviewDrawable(fakeFolder, size)
-            AppIconAdapter.Row.Group(g.id, g.name, icon)
+            groupRows += AppIconAdapter.Row.Group(g.id, g.name, icon)
+        }
+        // Smart Folders (Nova-style auto categories) — virtual ids prefix "smart:"
+        if (prefs.smartFolders) {
+            val remaining = apps.filter {
+                it.packageName !in hidden &&
+                    "${it.packageName}/${it.activityName}" !in groupedKeys
+            }
+            for ((cat, members) in SmartFolders.buildGroups(remaining, minApps = 2)) {
+                val fm = members.take(4).map {
+                    FolderMember(it.packageName, it.activityName, it.label)
+                }.toMutableList()
+                members.forEach { groupedKeys += "${it.packageName}/${it.activityName}" }
+                val fakeFolder = HomeItem(
+                    id = "smart:" + cat.id,
+                    packageName = "",
+                    activityName = "",
+                    label = cat.name,
+                    cellX = 0, cellY = 0, screen = 0,
+                    isFolder = true,
+                    folderName = cat.name,
+                    folderMembers = fm
+                )
+                val icon = createFolderPreviewDrawable(fakeFolder, size)
+                groupRows += AppIconAdapter.Row.Group("smart:" + cat.id, cat.name, icon)
+            }
+        }
+        val visible = apps.filter {
+            it.packageName !in hidden &&
+                "${it.packageName}/${it.activityName}" !in groupedKeys
         }
         drawerAdapter.submitAppsWithGroups(groupRows, visible, alphabetical = prefs.drawerAlphabetical)
     }
 
     private fun openDrawerGroup(groupId: String) {
+        // Smart folder virtual group
+        if (groupId.startsWith("smart:")) {
+            val catId = groupId.removePrefix("smart:")
+            val hidden = prefs.getHiddenPackages()
+            val remaining = allApps.filter { it.packageName !in hidden }
+            val built = SmartFolders.buildGroups(remaining, minApps = 2)
+            val match = built.find { it.first.id == catId } ?: return
+            val (cat, members) = match
+            val folderItem = HomeItem(
+                id = "drawer_group_smart_" + cat.id,
+                packageName = "",
+                activityName = "",
+                label = cat.name,
+                cellX = 0,
+                cellY = 0,
+                screen = currentPage,
+                isFolder = true,
+                folderName = cat.name,
+                folderMembers = members.map {
+                    FolderMember(it.packageName, it.activityName, it.label)
+                }.toMutableList()
+            )
+            openFolder(folderItem)
+            return
+        }
         val group = try { drawerGroupStore.load().find { it.id == groupId } } catch (_: Exception) { null }
         if (group == null) return
         // Open folder overlay ON TOP of the drawer (do not close drawer)
@@ -3563,6 +3989,40 @@ class HomeActivity : AppCompatActivity() {
         val end = minOf(start + DOCK_SLOTS, dockItems.size)
         val slice = dockItems.subList(start, end)
         for (item in slice) {
+            if (item.isDrawerShortcut) {
+                val iv = ImageView(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(iconPx, iconPx).apply {
+                        val gap = (prefs.dockIconGapDp * density).toInt()
+                        marginStart = gap
+                        marginEnd = gap
+                    }
+                    minimumWidth = iconPx
+                    minimumHeight = iconPx
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    val dr = loadDrawerShortcutDrawable(item)
+                    setImageDrawable(dr)
+                    if (item.drawerIconPath.isBlank()) setColorFilter(0xFFFFFFFF.toInt())
+                    else clearColorFilter()
+                    scaleX = 1f
+                    scaleY = 1f
+                    alpha = 1f
+                    tag = item.id
+                    setOnClickListener {
+                        if (draggingApp == null) {
+                            runIconClickAnim(this, modeOverride = item.drawerClickAnim.ifBlank { null }) { openDrawerAnimated() }
+                        }
+                    }
+                    val fake = AppInfo(
+                        packageName = "com.romaster.launcher.drawer",
+                        activityName = "DrawerShortcut",
+                        label = "Cajón",
+                        icon = null
+                    )
+                    setOnTouchListener(dockIconTouchListener(fake, item, this))
+                }
+                pageView.addView(iv)
+                continue
+            }
             val app = allApps.find {
                 it.packageName == item.packageName && it.activityName == item.activityName
             } ?: continue
@@ -3612,6 +4072,10 @@ class HomeActivity : AppCompatActivity() {
             elevateView(iconView)
             iconView.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
             dismissCurrentPopup()
+            if (item.isDrawerShortcut) {
+                showDrawerShortcutOptions(item, iconView, fromDock = true)
+                return@Runnable
+            }
             val popup = PopupMenu(this@HomeActivity, iconView, Gravity.TOP)
             popup.menu.add(0, 1, 0, "Quitar del dock")
             popup.menu.add(0, 2, 1, "Info de la app")
@@ -3679,11 +4143,15 @@ class HomeActivity : AppCompatActivity() {
                         armed && currentPopup != null -> {
                             // Keep menu open
                         }
-                        // Simple tap → open app (with icon anim)
+                        // Simple tap → open drawer shortcut or launch app
                         ev.actionMasked == MotionEvent.ACTION_UP &&
                             !armed && !started && !canceled && dist < touchSlop * 2 &&
                             draggingApp == null -> {
-                            launchAppAnimated(app, v)
+                            if (item.isDrawerShortcut) {
+                                runIconClickAnim(v, modeOverride = item.drawerClickAnim.ifBlank { null }) { openDrawerAnimated() }
+                            } else {
+                                launchAppAnimated(app, v)
+                            }
                         }
                         else -> resetElevation(v)
                     }
@@ -3705,9 +4173,10 @@ class HomeActivity : AppCompatActivity() {
         saveAllItems()
         renderDock()
         draggingApp = app
-        draggingHomeItem = null
+        // Keep the real HomeItem so endDrag can restore drawer shortcuts correctly
+        draggingHomeItem = item
         suppressEmptyLongPress = true
-        dragShadow = createDragShadow(app)
+        dragShadow = if (item.isDrawerShortcut) createDrawerDragShadow(item) else createDragShadow(app)
         dragShadow?.scaleX = 1.14f
         dragShadow?.scaleY = 1.14f
         (binding.homeRoot as ViewGroup).addView(dragShadow)
@@ -3979,6 +4448,22 @@ class HomeActivity : AppCompatActivity() {
             onLongPressDragGif = { sx, sy, event ->
                 dismissWidgetSheet()
                 startCustomWidgetDragFromPicker("gif", sx, sy, event)
+            },
+            onPickClock = {
+                dismissWidgetSheet()
+                placeClockWidget()
+            },
+            onLongPressDragClock = { sx, sy, event ->
+                dismissWidgetSheet()
+                startCustomWidgetDragFromPicker("clock", sx, sy, event)
+            },
+            onPickDrawer = {
+                dismissWidgetSheet()
+                placeDrawerShortcut()
+            },
+            onLongPressDragDrawer = { sx, sy, event ->
+                dismissWidgetSheet()
+                startCustomWidgetDragFromPicker("drawer", sx, sy, event)
             }
         )
         picker.attachTo(content)
@@ -4560,6 +5045,164 @@ class HomeActivity : AppCompatActivity() {
         binding.desktopContainer.post { showStackMemberPicker(item) }
     }
 
+
+    private fun placeDrawerShortcut() {
+        if (cellWidth <= 1f || cellHeight <= 1f) calculateMetrics()
+        val free = findFreeCellForSpan(1, 1)
+        if (free == null) {
+            Toast.makeText(this, "No hay espacio en esta página", Toast.LENGTH_SHORT).show()
+            return
+        }
+        placeDrawerShortcutAt(free.x, free.y)
+    }
+
+    private fun placeDrawerShortcutAt(cellX: Int, cellY: Int) {
+        val item = HomeItem(
+            id = "drawer_" + System.currentTimeMillis().toString(36),
+            packageName = "com.romaster.launcher.drawer",
+            activityName = "DrawerShortcut",
+            label = "Cajón",
+            screen = currentPage,
+            cellX = cellX,
+            cellY = cellY,
+            spanX = 1,
+            spanY = 1,
+            isDrawerShortcut = true
+        )
+        homeItems.add(item)
+        saveAllItems()
+        renderDesktop()
+        Toast.makeText(this, "Ícono del cajón agregado", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun placeDrawerShortcutOnDock(insertAt: Int) {
+        val item = HomeItem(
+            id = "drawer_" + System.currentTimeMillis().toString(36),
+            packageName = "com.romaster.launcher.drawer",
+            activityName = "DrawerShortcut",
+            label = "Cajón",
+            screen = 0,
+            cellX = insertAt.coerceAtLeast(0),
+            cellY = 0,
+            spanX = 1,
+            spanY = 1,
+            isDock = true,
+            isDrawerShortcut = true
+        )
+        val idx = insertAt.coerceIn(0, dockItems.size)
+        dockItems.add(idx, item)
+        dockItems.forEachIndexed { i, hi -> hi.cellX = i }
+        saveAllItems()
+        dockPageIndex = (idx / DOCK_SLOTS).coerceAtLeast(0)
+        renderDock()
+        Toast.makeText(this, "Ícono del cajón agregado al dock", Toast.LENGTH_SHORT).show()
+    }
+
+    /** Desktop visual for the placeable App Drawer shortcut (1×1). */
+    private fun createDrawerShortcutView(item: HomeItem, forDock: Boolean): View {
+        val density = resources.displayMetrics.density
+        val iconSize = if (desktopIconPx > 0) desktopIconPx else (56 * density).toInt()
+        val labelHeight = (28 * density).toInt()
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+        val longPressTimeout = ViewConfiguration.getLongPressTimeout().toLong()
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            tag = item.id
+            isClickable = true
+            isFocusable = true
+        }
+        val image = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(iconSize, iconSize)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            val dr = loadDrawerShortcutDrawable(item)
+            setImageDrawable(dr)
+            // Only tint the default vector-style icon
+            if (item.drawerIconPath.isBlank()) setColorFilter(0xFFFFFFFF.toInt())
+            else clearColorFilter()
+            elevation = 2 * density
+        }
+        root.addView(image)
+        root.addView(TextView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, labelHeight)
+            text = item.label.ifBlank { "Cajón" }
+            textSize = 11f
+            setTextColor(resources.getColor(R.color.romaster_text_primary, theme))
+            gravity = Gravity.CENTER
+            maxLines = 2
+            setShadowLayer(2f, 0f, 1f, 0x80000000.toInt())
+        })
+
+        val fakeApp = AppInfo(
+            packageName = item.packageName,
+            activityName = item.activityName,
+            label = item.label.ifBlank { "Cajón" },
+            icon = null
+        )
+        var downX = 0f
+        var downY = 0f
+        var moved = false
+        var longPressArmed = false
+        var dragStarted = false
+        val longPressRunnable = Runnable {
+            if (!moved && draggingApp == null
+                && !isDrawerOpen && !drawerGestureActive
+                && !suppressIconInteractions && !suppressEmptyLongPress
+            ) {
+                longPressArmed = true
+                iconLongPressActive = true
+                elevateView(root)
+                root.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                showDrawerShortcutOptions(item, root, fromDock = false)
+            }
+        }
+        root.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    if (suppressIconInteractions || isDrawerOpen || drawerGestureActive) {
+                        return@setOnTouchListener false
+                    }
+                    downX = event.rawX
+                    downY = event.rawY
+                    moved = false
+                    longPressArmed = false
+                    dragStarted = false
+                    view.handler?.postDelayed(longPressRunnable, longPressTimeout)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downX
+                    val dy = event.rawY - downY
+                    val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                    if (dist > touchSlop) {
+                        moved = true
+                        view.handler?.removeCallbacks(longPressRunnable)
+                    }
+                    if (longPressArmed && !dragStarted && dist > touchSlop && draggingApp == null) {
+                        dragStarted = true
+                        dismissCurrentPopup()
+                        startDesktopDrag(fakeApp, item, view, event)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    view.handler?.removeCallbacks(longPressRunnable)
+                    if (!moved && !longPressArmed && event.actionMasked == MotionEvent.ACTION_UP) {
+                        runIconClickAnim(image, modeOverride = item.drawerClickAnim.ifBlank { null }) { openDrawerAnimated() }
+                    }
+                    if (!(longPressArmed && draggingApp == null) && !dragStarted) {
+                        iconLongPressActive = false
+                        resetElevation(root)
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+        return root
+    }
+
     private fun placeGifWidget() {
         val sx = 2.coerceAtMost(columns.coerceAtLeast(1))
         val sy = 2.coerceAtMost(rows.coerceAtLeast(1))
@@ -4569,6 +5212,36 @@ class HomeActivity : AppCompatActivity() {
                 return
             }
         placeGifWidgetAt(free.x, free.y, sx, sy, openPicker = true)
+    }
+
+    private fun placeClockWidget() {
+        val sx = 4.coerceAtMost(columns.coerceAtLeast(1))
+        val sy = 2.coerceAtMost(rows.coerceAtLeast(1))
+        val free = findFreeCellForSpan(sx, sy)
+            ?: run {
+                Toast.makeText(this, "No hay espacio libre para el reloj", Toast.LENGTH_SHORT).show()
+                return
+            }
+        placeClockWidgetAt(free.x, free.y, sx, sy)
+    }
+
+    private fun placeClockWidgetAt(cellX: Int, cellY: Int, spanX: Int, spanY: Int) {
+        val item = HomeItem(
+            id = "clock_" + java.util.UUID.randomUUID().toString().take(8),
+            packageName = "com.romaster.launcher",
+            activityName = "ClockWidget",
+            label = "Reloj",
+            screen = currentPage,
+            cellX = cellX,
+            cellY = cellY,
+            spanX = spanX,
+            spanY = spanY,
+            isClockWidget = true
+        )
+        homeItems.add(item)
+        try { saveAllItems() } catch (_: Exception) {}
+        desktopNeedsFullRender = true
+        renderDesktop()
     }
 
     private fun placeGifWidgetAt(cellX: Int, cellY: Int, spanX: Int, spanY: Int, openPicker: Boolean) {
@@ -4678,7 +5351,11 @@ class HomeActivity : AppCompatActivity() {
             .coerceIn(0, (maxR - pendingDragSpanY).coerceAtLeast(0))
         dragStartRawX = event.rawX
         dragStartRawY = event.rawY
-        val label = if (type == "gif") "Imágenes & Gif's Animados" else "Pila de Widgets"
+        val label = when (type) {
+            "gif" -> "Imágenes & Gif's Animados"
+            "drawer" -> "Cajón"
+            else -> "Pila de Widgets"
+        }
         val fake = AppInfo(
             packageName = "romaster.$type",
             activityName = type,
@@ -4692,7 +5369,9 @@ class HomeActivity : AppCompatActivity() {
             spanX = pendingDragSpanX,
             spanY = pendingDragSpanY,
             isWidgetStack = type == "stack",
-            isGifWidget = type == "gif"
+            isGifWidget = type == "gif",
+            isClockWidget = type == "clock",
+            isDrawerShortcut = type == "drawer"
         )
         val shadowRect = gridRect(0, 0, pendingDragSpanX, pendingDragSpanY)
         val sw = shadowRect.width().coerceAtLeast(1)
@@ -4717,6 +5396,23 @@ class HomeActivity : AppCompatActivity() {
         dragGrabOffsetX = sw / 2f
         dragGrabOffsetY = sh / 2f
         moveDragShadow(event.rawX, event.rawY)
+        
+        if (type == "drawer") {
+            try { (binding.homeRoot as ViewGroup).removeView(shadow) } catch (_: Exception) {}
+            val iconShadow = createDrawerDragShadow(null)
+            dragShadow = iconShadow
+            (binding.homeRoot as ViewGroup).addView(iconShadow)
+            val isz = (if (desktopIconPx > 0) desktopIconPx else (56 * resources.displayMetrics.density).toInt())
+            iconShadow.measure(
+                View.MeasureSpec.makeMeasureSpec(isz, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(isz, View.MeasureSpec.EXACTLY)
+            )
+            iconShadow.layout(0, 0, isz, isz)
+            dragGrabOffsetX = isz / 2f
+            dragGrabOffsetY = isz / 2f
+            moveDragShadow(event.rawX, event.rawY)
+        }
+
         ensureDropOverlay()
         updateDropHighlight(event.rawX, event.rawY)
     }
@@ -4871,6 +5567,7 @@ class HomeActivity : AppCompatActivity() {
 
         val stackView = RomasterWidgetStackView(this).apply {
             swipeVertical = item.stackSwipeVertical
+            transitionEffect = item.stackTransition.ifBlank { "simple" }
             onAddClick = { showStackMemberPicker(item) }
             onPageChanged = { page ->
                 item.stackCurrentPage = page
@@ -6760,6 +7457,60 @@ class HomeActivity : AppCompatActivity() {
         try { saveAllItems() } catch (_: Exception) {}
     }
 
+    private fun createClockWidgetView(item: HomeItem): View? {
+        val density = resources.displayMetrics.density
+        val wrap = FrameLayout(this).apply {
+            tag = item.id
+            setBackgroundColor(0x00000000)
+        }
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = android.view.Gravity.CENTER
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        val timeView = android.widget.TextClock(this).apply {
+            format12Hour = "h:mm"
+            format24Hour = "HH:mm"
+            textSize = 56f
+            setTextColor(0xFFE8F7FF.toInt())
+            typeface = android.graphics.Typeface.create("sans-serif-light", android.graphics.Typeface.NORMAL)
+            gravity = android.view.Gravity.CENTER
+            setShadowLayer(18f * density, 0f, 0f, 0xAA00E5FF.toInt())
+            maxLines = 1
+        }
+        val dateView = android.widget.TextClock(this).apply {
+            format12Hour = "EEE, d MMM"
+            format24Hour = "EEE, d MMM"
+            textSize = 14f
+            setTextColor(0xCCB8E0FF.toInt())
+            gravity = android.view.Gravity.CENTER
+            setShadowLayer(8f * density, 0f, 0f, 0x8800B8FF.toInt())
+            setPadding(0, (4 * density).toInt(), 0, 0)
+        }
+        val accent = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams((48 * density).toInt(), (2 * density).toInt()).apply {
+                gravity = android.view.Gravity.CENTER_HORIZONTAL
+                topMargin = (6 * density).toInt()
+            }
+            background = android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(0x0000E5FF, 0xFF00E5FF.toInt(), 0xFFB000FF.toInt(), 0x0000E5FF)
+            ).apply { cornerRadius = density }
+        }
+        column.addView(timeView)
+        column.addView(dateView)
+        column.addView(accent)
+        wrap.addView(column)
+        wrap.setOnLongClickListener {
+            showWidgetOptions(item, wrap)
+            true
+        }
+        return wrap
+    }
+
     private fun createGifWidgetView(item: HomeItem): View? {
         val density = resources.displayMetrics.density
         val triggers = gifReactionTriggers(item)
@@ -7772,6 +8523,66 @@ class HomeActivity : AppCompatActivity() {
     }
 
     /** Floating card menu for stacks that does not cancel the active touch sequence. */
+
+    private fun showStackTransitionPicker(item: HomeItem) {
+        val transitions = listOf(
+            "none" to "Ninguno",
+            "simple" to "Simple",
+            "cube" to "Cubo",
+            "cube_in" to "Cubo (Interior)",
+            "hinge" to "Bisagra",
+            "swing" to "Swing",
+            "rotate" to "Rotar",
+            "flip" to "Dar la vuelta",
+            "flip_vertical" to "Dar la vuelta (invertido)",
+            "accordion" to "Acordeón",
+            "zoom_fade" to "Ampliar y desvanecer",
+            "zoom_fade_slide" to "Ampliar y desvanecer + traslación",
+            "crystal" to "Cristal"
+        )
+        val labels = transitions.map { it.second }.toTypedArray()
+        val current = transitions.indexOfFirst { it.first == item.stackTransition.ifBlank { "simple" } }.coerceAtLeast(0)
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Animación de la pila")
+            .setSingleChoiceItems(labels, current) { dialog, which ->
+                item.stackTransition = transitions[which].first
+                saveAllItems()
+                // Live-update on-screen stack if present
+                val wrap = binding.desktopContainer.findViewWithTag<View>(item.id)
+                val stack = (wrap as? ViewGroup)?.let { wg ->
+                    (0 until wg.childCount).map { wg.getChildAt(it) }.firstOrNull { it is RomasterWidgetStackView }
+                } as? RomasterWidgetStackView
+                stack?.transitionEffect = item.stackTransition
+                dialog.dismiss()
+                Toast.makeText(this, labels[which], Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun showDrawerClickAnimPicker(item: HomeItem) {
+        val keys = arrayOf("", "none", "bounce", "zoom", "squash", "spin")
+        val labels = arrayOf(
+            "Igual que el resto (global)",
+            "Sin animación",
+            "Toque con rebote",
+            "Zoom hacia nosotros",
+            "Aplastado elástico",
+            "Giro y desvanecer"
+        )
+        val current = keys.indexOf(item.drawerClickAnim).let { if (it >= 0) it else 0 }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Animación del ícono del cajón")
+            .setSingleChoiceItems(labels, current) { dialog, which ->
+                item.drawerClickAnim = keys[which]
+                saveAllItems()
+                dialog.dismiss()
+                Toast.makeText(this, labels[which], Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
     private fun showStackOptionsMenu(item: HomeItem, anchor: View) {
         dismissStackMenu()
         val density = resources.displayMetrics.density
@@ -7805,6 +8616,7 @@ class HomeActivity : AppCompatActivity() {
         addRow("Modo de ubicación") { showPlacementModeDialog(item) }
         addRow("Administrar Widgets") { showStackMemberPicker(item) }
         addRow("Orden de Pila") { showStackOrderDialog(item) }
+        addRow("Animación") { showStackTransitionPicker(item) }
         addRow("Quitar este widget") { removeCurrentStackMember(item) }
         addRow("Traer al Frente") { bringWidgetToFront(item) }
         addRow("Mover al Fondo") { sendWidgetToBack(item) }
@@ -8282,13 +9094,17 @@ class HomeActivity : AppCompatActivity() {
 
 
     private fun applyDrawerButtonVisibility() {
-        if (isDrawerOpen || isOverviewMode) {
-            binding.btnOpenDrawer.visibility = View.INVISIBLE
-        } else {
-            binding.btnOpenDrawer.visibility =
-                if (prefs.showDrawerButton) View.VISIBLE else View.GONE
-        }
+        // Nova-style: the bottom-bar drawer button is retired.
+        // Opening is via swipe-up and/or placeable drawer shortcut icons.
+        binding.btnOpenDrawer.visibility = View.GONE
     }
+
+    /** True when at least one drawer shortcut is on the desktop or dock. */
+    private fun hasDrawerShortcut(): Boolean =
+        homeItems.any { it.isDrawerShortcut } || dockItems.any { it.isDrawerShortcut }
+
+    /** Swipe-up opens the drawer only while no placeable shortcut exists. */
+    private fun canSwipeOpenDrawer(): Boolean = !hasDrawerShortcut()
 
     // ───────────────────────────── Overview ─────────────────────────────
 
@@ -9404,8 +10220,11 @@ class HomeActivity : AppCompatActivity() {
      * Shared icon-tap animation used for app launch AND folder open.
      * Runs [onEnd] when finished (or immediately if anim disabled / blocked).
      */
-    private fun runIconClickAnim(view: View?, onEnd: () -> Unit) {
-        val mode = try { prefs.iconClickAnim } catch (_: Exception) { "none" }
+    private fun runIconClickAnim(view: View?, modeOverride: String? = null, onEnd: () -> Unit) {
+        val mode = when {
+            modeOverride != null && modeOverride.isNotBlank() -> modeOverride
+            else -> try { prefs.iconClickAnim } catch (_: Exception) { "none" }
+        }
         if (mode == "none" || view == null || iconClickAnimRunning) {
             onEnd()
             return
@@ -9416,7 +10235,7 @@ class HomeActivity : AppCompatActivity() {
         }
         // Ensure we have a measurable size for pivot
         if (view.width <= 0 || view.height <= 0) {
-            view.post { runIconClickAnim(view, onEnd) }
+            view.post { runIconClickAnim(view, modeOverride, onEnd) }
             return
         }
         iconClickAnimRunning = true
@@ -9550,6 +10369,237 @@ class HomeActivity : AppCompatActivity() {
         } catch (e: Exception) {
             Toast.makeText(this, "No se pudo abrir la aplicación", Toast.LENGTH_SHORT).show()
         }
+    }
+
+
+
+    /** Resolve drawable for a drawer shortcut (default / asset / file). */
+    private fun loadDrawerShortcutDrawable(item: HomeItem): android.graphics.drawable.Drawable? {
+        val path = item.drawerIconPath
+        if (path.isBlank()) {
+            return try { getDrawable(R.drawable.ic_apps) } catch (_: Exception) { null }
+        }
+        return try {
+            when {
+                path.startsWith("asset:") -> {
+                    val name = path.removePrefix("asset:")
+                    assets.open("drawer_icons/$name").use { input ->
+                        android.graphics.drawable.Drawable.createFromStream(input, name)
+                    }
+                }
+                path.startsWith("/") -> {
+                    val f = File(path)
+                    if (f.isFile) android.graphics.drawable.Drawable.createFromPath(f.absolutePath) else null
+                }
+                else -> {
+                    // Treat as asset filename
+                    assets.open("drawer_icons/$path").use { input ->
+                        android.graphics.drawable.Drawable.createFromStream(input, path)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            try { getDrawable(R.drawable.ic_apps) } catch (_: Exception) { null }
+        }
+    }
+
+    private fun listDrawerAssetIcons(): List<String> {
+        return try {
+            assets.list("drawer_icons")
+                ?.filter { it.endsWith(".png", true) || it.endsWith(".webp", true) || it.endsWith(".jpg", true) }
+                ?.sortedBy { it.lowercase() }
+                .orEmpty()
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun copyDrawerIconToFiles(itemId: String, uri: Uri): File? {
+        return try {
+            val dir = File(filesDir, "drawer_icons").apply { if (!exists()) mkdirs() }
+            val dest = File(dir, "$itemId.png")
+            contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(dest).use { output -> input.copyTo(output) }
+            } ?: return null
+            if (dest.length() <= 0L) {
+                dest.delete()
+                return null
+            }
+            dest
+        } catch (e: Exception) {
+            FileLogger.e("DrawerIcon", "copy failed", e)
+            null
+        }
+    }
+
+    private fun showDrawerIconPickerDialog(item: HomeItem) {
+        val density = resources.displayMetrics.density
+        val names = listDrawerAssetIcons()
+        var selected: String? = item.drawerIconPath.takeIf { it.isNotBlank() }
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((16 * density).toInt(), (16 * density).toInt(), (16 * density).toInt(), (8 * density).toInt())
+        }
+        root.addView(TextView(this).apply {
+            text = "Cambiar Ícono"
+            textSize = 18f
+            setTextColor(0xFFFFFFFF.toInt())
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(0, 0, 0, (12 * density).toInt())
+        })
+
+        val scroll = android.widget.ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (320 * density).toInt()
+            )
+        }
+        val grid = android.widget.GridLayout(this).apply {
+            columnCount = 5
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        fun cellBg(selectedCell: Boolean) = android.graphics.drawable.GradientDrawable().apply {
+            cornerRadius = 12f * density
+            setColor(if (selectedCell) 0x334FC3F7 else 0x22FFFFFF)
+            if (selectedCell) setStroke((2 * density).toInt(), 0xFF4FC3F7.toInt())
+        }
+
+        val cellSize = (56 * density).toInt()
+        val views = mutableListOf<FrameLayout>()
+
+        // Default icon cell
+        fun addCell(key: String, drawable: android.graphics.drawable.Drawable?, tintDefault: Boolean) {
+            val cell = FrameLayout(this).apply {
+                val lp = android.widget.GridLayout.LayoutParams().apply {
+                    width = cellSize
+                    height = cellSize
+                    setMargins((4 * density).toInt(), (4 * density).toInt(), (4 * density).toInt(), (4 * density).toInt())
+                }
+                layoutParams = lp
+                background = cellBg(selected == key || (key == "" && selected.isNullOrBlank()))
+                isClickable = true
+            }
+            val iv = ImageView(this).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    (40 * density).toInt(), (40 * density).toInt(), Gravity.CENTER
+                )
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setImageDrawable(drawable)
+                if (tintDefault) setColorFilter(0xFFFFFFFF.toInt())
+            }
+            cell.addView(iv)
+            cell.setOnClickListener {
+                selected = key
+                views.forEachIndexed { idx, v ->
+                    // re-apply selection visuals cheaply
+                }
+                // Refresh all cell backgrounds
+                for (v in views) {
+                    val k = v.tag as? String ?: ""
+                    v.background = cellBg(selected == k || (k == "" && selected.isNullOrBlank()))
+                }
+            }
+            cell.tag = key
+            views.add(cell)
+            grid.addView(cell)
+        }
+
+        val defDr = try { getDrawable(R.drawable.ic_apps) } catch (_: Exception) { null }
+        addCell("", defDr, tintDefault = true)
+        for (name in names) {
+            val dr = try {
+                assets.open("drawer_icons/$name").use { android.graphics.drawable.Drawable.createFromStream(it, name) }
+            } catch (_: Exception) { null }
+            addCell("asset:$name", dr, tintDefault = false)
+        }
+        scroll.addView(grid)
+        root.addView(scroll)
+
+        val dialog = android.app.AlertDialog.Builder(this)
+            .setView(root)
+            .setPositiveButton("Aceptar") { _, _ ->
+                val sel = selected
+                item.drawerIconPath = when {
+                    sel.isNullOrBlank() -> ""
+                    else -> sel
+                }
+                saveAllItems()
+                renderDesktop()
+                renderDock()
+            }
+            .setNegativeButton("Cancelar", null)
+            .setNeutralButton("Cargar Ícono") { _, _ ->
+                pendingDrawerIconItemId = item.id
+                try {
+                    pickDrawerIconLauncher.launch(arrayOf("image/png", "image/webp", "image/*"))
+                } catch (e: Exception) {
+                    Toast.makeText(this, "No se pudo abrir el selector", Toast.LENGTH_SHORT).show()
+                    pendingDrawerIconItemId = null
+                }
+            }
+            .create()
+        dialog.show()
+        dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(0xFF1E1E1E.toInt()))
+    }
+
+    /** Long-press menu for the placeable App Drawer shortcut (Nova-style). */
+    private fun showDrawerShortcutOptions(item: HomeItem, anchor: View, fromDock: Boolean) {
+        dismissCurrentPopup()
+        val popup = PopupMenu(this, anchor, Gravity.END)
+        popup.menu.add(0, 1, 0, "Cambiar Ícono")
+        popup.menu.add(0, 2, 1, "Animación")
+        popup.menu.add(0, 3, 2, "Eliminar")
+        popup.setOnMenuItemClickListener { mi ->
+            when (mi.itemId) {
+                1 -> showDrawerIconPickerDialog(item)
+                2 -> showDrawerClickAnimPicker(item)
+                3 -> confirmRemoveDrawerShortcut(item, fromDock)
+            }
+            resetElevation(anchor)
+            true
+        }
+        popup.setOnDismissListener {
+            if (draggingApp == null) {
+                resetElevation(anchor)
+                iconLongPressActive = false
+            }
+            if (currentPopup == popup) currentPopup = null
+        }
+        currentPopup = popup
+        popup.show()
+    }
+
+    private fun confirmRemoveDrawerShortcut(item: HomeItem, fromDock: Boolean) {
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Eliminar el Icono del Cajón de Aplicaciones")
+            .setMessage(
+                "Eliminar este icono puede impedir el acceso al cajón de aplicaciones.\n" +
+                "Otra forma de acceder al cajón es deslizar hacia arriba desde el escritorio."
+            )
+            .setPositiveButton("ELIMINA Y HABILITA DESLIZAR PARA ABRIR") { _, _ ->
+                homeItems.removeAll { it.id == item.id || it.isDrawerShortcut }
+                dockItems.removeAll { it.id == item.id || it.isDrawerShortcut }
+                dockItems.forEachIndexed { idx, hi -> hi.cellX = idx }
+                prefs.drawerOpenMode = "swipe"
+                saveAllItems()
+                renderDesktop()
+                renderDock()
+            }
+            .setNeutralButton("ELIMINAR DE TODAS FORMAS") { _, _ ->
+                homeItems.removeAll { it.id == item.id }
+                dockItems.removeAll { it.id == item.id }
+                dockItems.forEachIndexed { idx, hi -> hi.cellX = idx }
+                saveAllItems()
+                renderDesktop()
+                renderDock()
+            }
+            .setNegativeButton("CANCELAR", null)
+            .show()
     }
 
     private fun showDesktopAppOptions(app: AppInfo, item: HomeItem, anchor: View) {
@@ -11155,6 +12205,7 @@ class HomeActivity : AppCompatActivity() {
         } catch (_: Exception) {}
 
         super.onResume()
+        maybeOpenDrawerWidgetsFromSettings()
         try { appWidgetHost.startListening() } catch (_: Exception) {}
         registerUnlockReceiver()
 

@@ -47,6 +47,7 @@ class SettingsActivity : AppCompatActivity() {
         "flip_vertical" to "Dar la vuelta en vertical",
         "accordion" to "Acordeón",
         "zoom_fade" to "Ampliar y desvanecer",
+        "zoom_fade_slide" to "Ampliar y desvanecer + traslación",
         "crystal" to "Cristal"
     )
 
@@ -172,8 +173,29 @@ class SettingsActivity : AppCompatActivity() {
             prefs.unlockAnimationsEnabled = it
             rebuild() // refresh checkbox UI immediately (same as other switches)
         }
-        checkRow("Botón del cajón de apps", prefs.showDrawerButton) {
-            prefs.showDrawerButton = it; dirtyLayout = true; rebuild()
+        val drawerModeLabel = if (prefs.drawerOpenMode == "icon") "Ícono" else "Deslizar"
+        row("Apertura del cajón", drawerModeLabel) {
+            val modes = arrayOf("Deslizar", "Ícono")
+            val current = if (prefs.drawerOpenMode == "icon") 1 else 0
+            android.app.AlertDialog.Builder(this)
+                .setTitle("Apertura del cajón")
+                .setSingleChoiceItems(modes, current) { dialog, which ->
+                    if (which == 0) {
+                        prefs.drawerOpenMode = "swipe"
+                        dirtyLayout = true
+                        rebuild()
+                        dialog.dismiss()
+                    } else {
+                        prefs.drawerOpenMode = "icon"
+                        prefs.pendingOpenDrawerWidgets = true
+                        dirtyLayout = true
+                        dialog.dismiss()
+                        // Leave settings → home opens drawer on widgets tab so user can place the icon
+                        finish()
+                    }
+                }
+                .setNegativeButton("Cancelar", null)
+                .show()
         }
         checkRow("Mostrar dock", prefs.showDock) {
             prefs.showDock = it; dirtyLayout = true; rebuild()
@@ -189,10 +211,7 @@ class SettingsActivity : AppCompatActivity() {
                     prefs.dockIconGapDp = it; dirtyLayout = true; rebuild()
                 }
             }
-            row("Posición del dock", if (prefs.dockAboveDrawerButton) "Encima del botón del cajón" else "Debajo del botón del cajón") {
-                prefs.dockAboveDrawerButton = !prefs.dockAboveDrawerButton; dirtyLayout = true
-                rebuild()
-            }
+            // Posición del dock eliminada: el botón del cajón ya no es fijo en la barra inferior
             checkRow("Borde cristal del dock", prefs.dockGlassBorder) {
                 prefs.dockGlassBorder = it; dirtyLayout = true; rebuild()
             }
@@ -219,6 +238,9 @@ class SettingsActivity : AppCompatActivity() {
         }
         checkRow("Agrupar en orden alfabético", prefs.drawerAlphabetical) {
             prefs.drawerAlphabetical = it; dirtyDrawer = true; rebuild()
+        }
+        checkRow("Smart Folders", prefs.smartFolders) {
+            prefs.smartFolders = it; dirtyDrawer = true; rebuild()
         }
 
         row("Grupos del cajón", "Carpetas y pestañas personalizadas del cajón") {

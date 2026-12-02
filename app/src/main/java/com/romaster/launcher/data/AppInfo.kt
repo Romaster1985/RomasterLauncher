@@ -67,8 +67,18 @@ data class HomeItem(
     var stackSwipeVertical: Boolean = true,
     /** Current visible page index inside the stack */
     var stackCurrentPage: Int = 0,
+    /** Page transition for this stack: same keys as desktop pageTransition. */
+    var stackTransition: String = "simple",
     /** True when this is the custom animated-GIF widget */
     var isGifWidget: Boolean = false,
+    /** True when this is the built-in futuristic clock/date widget */
+    var isClockWidget: Boolean = false,
+    /** True when this is a placeable App Drawer shortcut (Nova-style). */
+    var isDrawerShortcut: Boolean = false,
+    /** Custom icon for drawer shortcut: "" = default, "asset:name.png", or absolute file path. */
+    var drawerIconPath: String = "",
+    /** Per-icon click animation for drawer shortcut; blank = use global setting. */
+    var drawerClickAnim: String = "",
     /** Absolute path to the GIF file under app filesDir (empty until user picks one) */
     var gifPath: String = "",
     /**
@@ -108,7 +118,7 @@ data class HomeItem(
     var aboveIcons: Boolean = true
 ) {
     /** Convenience: this item occupies widget space (single widget, stack, or GIF). */
-    val isAnyWidget: Boolean get() = isWidget || isWidgetStack || isGifWidget
+    val isAnyWidget: Boolean get() = isWidget || isWidgetStack || isGifWidget || isClockWidget
 }
 
 /**

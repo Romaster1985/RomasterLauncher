@@ -37,14 +37,37 @@ class BackupManager(
 
     fun collectMedia(): List<MediaEntry> {
         val out = mutableListOf<MediaEntry>()
+        val seen = mutableSetOf<String>()
+        fun addUnique(zipPath: String, f: File) {
+            if (!f.isFile || f.length() <= 0L) return
+            if (f.absolutePath in seen) return
+            seen.add(f.absolutePath)
+            out.add(MediaEntry(zipPath, f))
+        }
         for (item in homeRepo.loadItems()) {
-            if (!item.isGifWidget) continue
-            val path = item.gifPath
-            if (path.isBlank()) continue
+            if (item.isGifWidget) {
+                val path = item.gifPath
+                if (path.isNotBlank()) {
+                    val f = File(path)
+                    val name = f.name.ifBlank { "${item.id}.img" }
+                    addUnique("media/$name", f)
+                }
+            }
+            if (item.isDrawerShortcut) {
+                val path = item.drawerIconPath
+                if (path.startsWith("/")) {
+                    val f = File(path)
+                    val name = f.name.ifBlank { "${item.id}.png" }
+                    addUnique("drawer_icons/$name", f)
+                }
+            }
+        }
+        // User wallpapers (recent picks stored as absolute paths)
+        for ((idx, path) in prefs.recentWallpaperPaths.withIndex()) {
+            if (path.isBlank() || path.startsWith("asset:") || !path.startsWith("/")) continue
             val f = File(path)
-            if (!f.isFile || f.length() <= 0L) continue
-            val name = f.name.ifBlank { "${item.id}.img" }
-            out.add(MediaEntry("media/$name", f))
+            val name = f.name.ifBlank { "wallpaper_$idx.jpg" }
+            addUnique("wallpaper/$name", f)
         }
         return out
     }
@@ -66,7 +89,23 @@ class BackupManager(
             "exportedAt",
             SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).format(Date())
         )
-        root.put("settings", prefs.exportSettingsJson())
+        val settingsObj = prefs.exportSettingsJson()
+        if (relativeMedia) {
+            // Point recent wallpapers at wallpaper/ entries inside the zip
+            val recent = prefs.recentWallpaperPaths
+            val relRecent = JSONArray()
+            for (path in recent) {
+                if (path.startsWith("/") ) {
+                    val f = File(path)
+                    val name = f.name.ifBlank { "wallpaper.jpg" }
+                    relRecent.put("wallpaper/$name")
+                } else {
+                    relRecent.put(path)
+                }
+            }
+            settingsObj.put("recentWallpaperPaths", relRecent)
+        }
+        root.put("settings", settingsObj)
         root.put("iconPack", iconPackManager.getCurrentPackPackage() ?: "")
 
         val items = homeRepo.loadItems()
@@ -90,7 +129,18 @@ class BackupManager(
                 put("isWidgetStack", item.isWidgetStack)
                 put("stackSwipeVertical", item.stackSwipeVertical)
                 put("stackCurrentPage", item.stackCurrentPage)
+                put("stackTransition", item.stackTransition)
                 put("isGifWidget", item.isGifWidget)
+                put("isClockWidget", item.isClockWidget)
+                put("isDrawerShortcut", item.isDrawerShortcut)
+                put("drawerIconPath", run {
+                    val p = item.drawerIconPath
+                    when {
+                        p.startsWith("/") -> mediaByAbs[p] ?: p
+                        else -> p
+                    }
+                })
+                put("drawerClickAnim", item.drawerClickAnim)
                 val gp = item.gifPath
                 put("gifPath", if (relativeMedia) (mediaByAbs[gp] ?: gp) else gp)
                 put("gifAspectMode", item.gifAspectMode)
@@ -225,8 +275,8 @@ class BackupManager(
                                 zis.copyTo(baos)
                                 jsonText = baos.toString(Charsets.UTF_8.name())
                             }
-                            name.startsWith("media/") -> {
-                                val dest = File(tmpDir, name.substringAfterLast('/'))
+                            name.startsWith("media/") || name.startsWith("wallpaper/") || name.startsWith("drawer_icons/") -> {
+                                val dest = File(tmpDir, name.replace('/', '_'))
                                 FileOutputStream(dest).use { zis.copyTo(it) }
                                 mediaTmp[name] = dest
                                 mediaTmp[name.substringAfterLast('/')] = dest
@@ -317,6 +367,33 @@ class BackupManager(
                         gifPath = if (local.isFile) local.absolutePath else ""
                     }
                 }
+                var drawerIconPath = obj.optString("drawerIconPath", "")
+                if (obj.optBoolean("isDrawerShortcut", false) && drawerIconPath.isNotBlank()) {
+                    if (drawerIconPath.startsWith("drawer_icons/") || drawerIconPath.startsWith("/")) {
+                        val baseName = drawerIconPath.substringAfterLast('/')
+                        val key = when {
+                            mediaFiles.containsKey(drawerIconPath) -> drawerIconPath
+                            mediaFiles.containsKey("drawer_icons/$baseName") -> "drawer_icons/$baseName"
+                            mediaFiles.containsKey(baseName) -> baseName
+                            else -> null
+                        }
+                        if (key != null) {
+                            val src = mediaFiles[key]
+                            if (src != null && src.isFile) {
+                                val iconsDir = File(context.filesDir, "drawer_icons").apply { if (!exists()) mkdirs() }
+                                val dest = File(iconsDir, "$id.${src.extension.ifBlank { "png" }}")
+                                try {
+                                    src.copyTo(dest, overwrite = true)
+                                    drawerIconPath = dest.absolutePath
+                                } catch (_: Exception) {
+                                }
+                            }
+                        } else if (drawerIconPath.startsWith("drawer_icons/")) {
+                            drawerIconPath = ""
+                        }
+                    }
+                    // asset: paths stay as-is
+                }
                 list.add(
                     HomeItem(
                         id = id,
@@ -338,7 +415,12 @@ class BackupManager(
                         stackMembers = stackMembers,
                         stackSwipeVertical = obj.optBoolean("stackSwipeVertical", true),
                         stackCurrentPage = obj.optInt("stackCurrentPage", 0),
+                        stackTransition = obj.optString("stackTransition", "simple"),
                         isGifWidget = obj.optBoolean("isGifWidget", false),
+                        isClockWidget = obj.optBoolean("isClockWidget", false),
+                        isDrawerShortcut = obj.optBoolean("isDrawerShortcut", false),
+                        drawerIconPath = drawerIconPath,
+                        drawerClickAnim = obj.optString("drawerClickAnim", ""),
                         gifPath = gifPath,
                         gifAspectMode = obj.optString("gifAspectMode", "fit"),
                         zOrder = obj.optInt("zOrder", 0),
@@ -359,6 +441,34 @@ class BackupManager(
             }
             homeRepo.saveItems(list)
         }
+        // Restore wallpaper files referenced as wallpaper/... in settings
+        try {
+            val wallDir = File(context.filesDir, "wallpapers_backup").apply { if (!exists()) mkdirs() }
+            val recent = prefs.recentWallpaperPaths.toMutableList()
+            var changed = false
+            for (i in recent.indices) {
+                val path = recent[i]
+                if (path.startsWith("wallpaper/") || path.startsWith("media/")) {
+                    val baseName = path.substringAfterLast('/')
+                    val key = when {
+                        mediaFiles.containsKey(path) -> path
+                        mediaFiles.containsKey("wallpaper/$baseName") -> "wallpaper/$baseName"
+                        mediaFiles.containsKey(baseName) -> baseName
+                        else -> null
+                    }
+                    val src = key?.let { mediaFiles[it] }
+                    if (src != null && src.isFile) {
+                        val dest = File(wallDir, baseName)
+                        try {
+                            src.copyTo(dest, overwrite = true)
+                            recent[i] = dest.absolutePath
+                            changed = true
+                        } catch (_: Exception) {}
+                    }
+                }
+            }
+            if (changed) prefs.recentWallpaperPaths = recent
+        } catch (_: Exception) {}
         if (root.has("drawerGroups")) {
             val gArr = root.getJSONArray("drawerGroups")
             val groups = mutableListOf<DrawerGroup>()

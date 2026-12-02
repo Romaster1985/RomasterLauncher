@@ -46,6 +46,9 @@ class RomasterWidgetStackView @JvmOverloads constructor(
     /** true = vertical swipe (Action Launcher style); false = horizontal */
     var swipeVertical: Boolean = true
 
+    /** Same keys as desktop pageTransition: simple, cube, hinge, swing, … */
+    var transitionEffect: String = "simple"
+
     /** When true (long-press menu / drag), refuse to start page swipes. */
     var pagingLocked: Boolean = false
 
@@ -226,6 +229,15 @@ class RomasterWidgetStackView @JvmOverloads constructor(
         for (i in pages.indices) {
             val v = pages[i]
             v.visibility = View.VISIBLE
+            v.rotation = 0f
+            v.rotationX = 0f
+            v.rotationY = 0f
+            v.scaleX = 1f
+            v.scaleY = 1f
+            v.translationZ = 0f
+            v.elevation = 0f
+            v.pivotX = w / 2f
+            v.pivotY = h / 2f
             if (swipeVertical) {
                 v.translationX = 0f
                 v.translationY = ((i - currentPage) * h).toFloat()
@@ -233,29 +245,312 @@ class RomasterWidgetStackView @JvmOverloads constructor(
                 v.translationY = 0f
                 v.translationX = ((i - currentPage) * w).toFloat()
             }
-            v.alpha = if (i == currentPage) 1f else 0.35f
+            // Fully hide non-current pages — avoids a translucent flash when effects end
+            v.alpha = if (i == currentPage) 1f else 0f
         }
         invalidate()
     }
 
     private fun applyDragOffset(offset: Float) {
-        val w = width.coerceAtLeast(1)
-        val h = height.coerceAtLeast(1)
+        val w = width.coerceAtLeast(1).toFloat()
+        val h = height.coerceAtLeast(1).toFloat()
         val size = if (swipeVertical) h else w
+        val effect = transitionEffect.ifBlank { "simple" }
+        // Strong perspective so 3D rotations read clearly inside the small stack bounds
+        val cam = 6.5f * density * size
+
         for (i in pages.indices) {
             val v = pages[i]
             v.visibility = View.VISIBLE
-            val base = (i - currentPage) * size
-            if (swipeVertical) {
-                v.translationX = 0f
-                v.translationY = base + offset
-            } else {
-                v.translationY = 0f
-                v.translationX = base + offset
+            v.rotation = 0f
+            v.rotationX = 0f
+            v.rotationY = 0f
+            v.scaleX = 1f
+            v.scaleY = 1f
+            v.translationX = 0f
+            v.translationY = 0f
+            v.translationZ = 0f
+            v.alpha = 1f
+            v.pivotX = w / 2f
+            v.pivotY = h / 2f
+            v.cameraDistance = cam
+            v.elevation = 0f
+
+            // p: 0 = centered as current page
+            //    -1 = one full page toward the "previous" direction
+            //    +1 = one full page toward the "next" direction
+            val pos = (i - currentPage) * size + offset
+            val p = pos / size
+
+            // Cull pages more than ~1 step away
+            if (kotlin.math.abs(p) > 1.15f) {
+                v.alpha = 0f
+                if (swipeVertical) v.translationY = pos else v.translationX = pos
+                continue
             }
-            // Fade non-visible pages a bit
-            val dist = abs((base + offset) / size.toFloat())
-            v.alpha = (1f - dist * 0.55f).coerceIn(0.25f, 1f)
+
+            when (effect) {
+                "none" -> {
+                    if (swipeVertical) {
+                        v.translationY = if (kotlin.math.abs(p) < 0.5f) 0f else pos
+                    } else {
+                        v.translationX = if (kotlin.math.abs(p) < 0.5f) 0f else pos
+                    }
+                    v.alpha = if (kotlin.math.abs(p) < 0.5f) 1f else 0f
+                }
+
+                // ── Cubo exterior / Cubo interior ────────────────────────────
+                // Horizontal ya estaba bien. En vertical el signo de rotaciónX
+                // quedaba invertido respecto al exterior/interior → se intercambian.
+                "cube", "cube_in" -> {
+                    val exterior = effect != "cube_in"
+                    // Base: +1 exterior, -1 interior. En vertical hay que invertir
+                    // porque el eje X tiene convención opuesta a Y en nuestra geometría.
+                    var s = if (exterior) 1f else -1f
+                    if (swipeVertical) s = -s
+
+                    if (swipeVertical) {
+                        if (p >= 0f) {
+                            val edgeY = h * p
+                            v.pivotY = 0f
+                            v.translationY = edgeY
+                            v.rotationX = s * 90f * p
+                        } else {
+                            val edgeY = h * (1f + p)
+                            v.pivotY = h
+                            v.translationY = edgeY - h
+                            v.rotationX = s * 90f * p
+                        }
+                    } else {
+                        if (p >= 0f) {
+                            val edgeX = w * p
+                            v.pivotX = 0f
+                            v.translationX = edgeX
+                            v.rotationY = s * 90f * p
+                        } else {
+                            val edgeX = w * (1f + p)
+                            v.pivotX = w
+                            v.translationX = edgeX - w
+                            v.rotationY = s * 90f * p
+                        }
+                    }
+                    val angle = if (swipeVertical) kotlin.math.abs(v.rotationX) else kotlin.math.abs(v.rotationY)
+                    v.alpha = if (angle > 88f) 0f else 1f
+                    // Cara más frontal (menor |ángulo|) queda delante
+                    v.translationZ = (90f - angle) * density
+                }
+
+                // ── Bisagra: siempre mismo lado (izq / arriba) ────────────────
+                // Vertical OK. Horizontal: corregir orden de capas (Z) para que
+                // la página que debe ir detrás no tape a la otra.
+                "hinge" -> {
+                    if (swipeVertical) {
+                        // Bisagra fija en borde SUPERIOR
+                        v.pivotY = 0f
+                        v.pivotX = w / 2f
+                        // p>0 (swipe abajo, saliente): rotationX > 0
+                        // p<0 (swipe arriba, saliente): rotationX < 0
+                        v.rotationX = 90f * p
+                        v.translationY = 0f
+                        val angle = kotlin.math.abs(v.rotationX)
+                        // Orden Z pedido:
+                        //  · swipe ABAJO  → saliente ENCIMA de entrante
+                        //  · swipe ARRIBA → saliente DETRÁS de entrante
+                        // Swipe abajo:  saliente rotX>0, entrante rotX<0 → Z = +rotX
+                        // Swipe arriba: saliente rotX<0, entrante rotX>0 → Z = +rotX
+                        // (antes estaba con signo invertido: -rotX)
+                        v.translationZ = v.rotationX * density
+                        v.alpha = if (angle > 88f) 0f else 1f
+                    } else {
+                        // Bisagra fija en borde IZQUIERDO (sin cambios)
+                        v.pivotX = 0f
+                        v.pivotY = h / 2f
+                        v.rotationY = 90f * p
+                        v.translationX = 0f
+                        val angle = kotlin.math.abs(v.rotationY)
+                        v.translationZ = (-v.rotationY) * density
+                        v.alpha = if (angle > 88f) 0f else 1f
+                    }
+                }
+
+                // ── Dar la vuelta (hoja, eje según gesto) ─────────────────────
+                // Horizontal (rotationY): ya perfecto.
+                // Vertical (rotationX): invertir signos para que la parte cercana
+                // al usuario quede del lado correcto según el swipe, y ordenar Z.
+                "flip" -> {
+                    if (p <= 0f) {
+                        val progress = (-p).coerceIn(0f, 1f)
+                        if (progress <= 0.5f) {
+                            val angle = progress * 180f // 0 → 90
+                            if (swipeVertical) {
+                                // Eje horizontal: invertir respecto a la versión anterior
+                                v.rotationX = angle // 0 → +90
+                            } else {
+                                v.rotationY = angle // 0 → +90 (OK)
+                            }
+                            v.alpha = 1f
+                            // Primera mitad: esta página es la cercana
+                            v.translationZ = 8f * density
+                        } else {
+                            v.alpha = 0f
+                            if (swipeVertical) v.rotationX = 90f else v.rotationY = 90f
+                            v.translationZ = 0f
+                        }
+                    } else {
+                        val progress = (1f - p).coerceIn(0f, 1f)
+                        if (progress >= 0.5f) {
+                            val angle = progress * 180f - 180f // -90 → 0
+                            if (swipeVertical) {
+                                // Incoming starts at -90° (other side of the paper) → 0°
+                                v.rotationX = angle // angle: -90 → 0
+                            } else {
+                                v.rotationY = angle // -90 → 0 (OK)
+                            }
+                            v.alpha = 1f
+                            v.translationZ = 8f * density
+                        } else {
+                            v.alpha = 0f
+                            if (swipeVertical) v.rotationX = -90f else v.rotationY = -90f
+                            v.translationZ = 0f
+                        }
+                    }
+                }
+
+                // ── Dar la vuelta (invertido): eje perpendicular al gesto ─────
+                "flip_vertical" -> {
+                    if (p <= 0f) {
+                        val progress = (-p).coerceIn(0f, 1f)
+                        if (progress <= 0.5f) {
+                            val angle = progress * 180f // 0 → 90
+                            if (swipeVertical) {
+                                // Gesto vertical → giro en Y (horizontal) — ya OK
+                                v.rotationY = angle
+                            } else {
+                                // Gesto horizontal → giro en X (vertical) — corregir signo
+                                v.rotationX = angle // era -angle
+                            }
+                            v.alpha = 1f
+                            v.translationZ = 8f * density
+                        } else {
+                            v.alpha = 0f
+                            if (swipeVertical) v.rotationY = 90f else v.rotationX = 90f
+                            v.translationZ = 0f
+                        }
+                    } else {
+                        val progress = (1f - p).coerceIn(0f, 1f)
+                        if (progress >= 0.5f) {
+                            val angle = progress * 180f - 180f // -90 → 0
+                            if (swipeVertical) {
+                                v.rotationY = angle
+                            } else {
+                                v.rotationX = angle
+                            }
+                            v.alpha = 1f
+                            v.translationZ = 8f * density
+                        } else {
+                            v.alpha = 0f
+                            if (swipeVertical) v.rotationY = -90f else v.rotationX = -90f
+                            v.translationZ = 0f
+                        }
+                    }
+                }
+
+                "swing" -> {
+                    v.pivotX = w / 2f
+                    v.pivotY = h * 1.75f
+                    val maxAngle = 90f
+                    if (swipeVertical) {
+                        v.rotation = maxAngle * p
+                        v.translationY = pos * 0.25f
+                    } else {
+                        v.rotation = -maxAngle * p
+                        v.translationX = pos * 0.25f
+                    }
+                    val ap = kotlin.math.abs(p)
+                    v.alpha = when {
+                        ap < 0.88f -> 1f
+                        ap >= 1f -> 0f
+                        else -> ((1f - ap) / 0.12f).coerceIn(0f, 1f)
+                    }
+                }
+
+                "rotate" -> {
+                    v.pivotX = w / 2f
+                    v.pivotY = h * 2.4f
+                    val maxAngle = 90f
+                    if (swipeVertical) {
+                        v.rotation = maxAngle * p
+                    } else {
+                        v.rotation = -maxAngle * p
+                    }
+                    val ap = kotlin.math.abs(p)
+                    v.alpha = when {
+                        ap < 0.88f -> 1f
+                        ap >= 1f -> 0f
+                        else -> ((1f - ap) / 0.12f).coerceIn(0f, 1f)
+                    }
+                }
+
+                "accordion" -> {
+                    if (swipeVertical) {
+                        v.pivotY = if (p >= 0f) 0f else h
+                        val sy = (1f - kotlin.math.abs(p)).coerceIn(0.02f, 1f)
+                        v.scaleY = sy
+                        v.translationY = 0f
+                    } else {
+                        v.pivotX = if (p >= 0f) 0f else w
+                        val sx = (1f - kotlin.math.abs(p)).coerceIn(0.02f, 1f)
+                        v.scaleX = sx
+                        v.translationX = 0f
+                    }
+                    val ap = kotlin.math.abs(p)
+                    v.alpha = when {
+                        ap < 0.9f -> 1f
+                        ap >= 1f -> 0f
+                        else -> ((1f - ap) / 0.1f).coerceIn(0f, 1f)
+                    }
+                }
+
+                "zoom_fade" -> {
+                    if (swipeVertical) v.translationY = pos * 0.4f
+                    else v.translationX = pos * 0.4f
+                    val ap = kotlin.math.abs(p)
+                    val s = (1f - ap * 0.4f).coerceIn(0.4f, 1f)
+                    v.scaleX = s
+                    v.scaleY = s
+                    v.alpha = (1f - ap).coerceIn(0f, 1f)
+                }
+
+                // Misma idea que zoom_fade en escritorio + traslación (la pila ya
+                // traslada en zoom_fade; aquí reforzamos un poco el desplazamiento).
+                "zoom_fade_slide" -> {
+                    if (swipeVertical) v.translationY = pos * 0.55f
+                    else v.translationX = pos * 0.55f
+                    val ap = kotlin.math.abs(p)
+                    val s = (1f - ap * 0.35f).coerceIn(0.4f, 1f)
+                    v.scaleX = s
+                    v.scaleY = s
+                    v.alpha = (1f - ap).coerceIn(0f, 1f)
+                }
+
+                "crystal" -> {
+                    if (swipeVertical) v.translationY = pos
+                    else v.translationX = pos
+                    val ap = kotlin.math.abs(p)
+                    val s = (1f - ap * 0.12f).coerceIn(0.8f, 1f)
+                    v.scaleX = s
+                    v.scaleY = s
+                    v.alpha = (1f - ap).coerceIn(0f, 1f)
+                }
+
+                else -> {
+                    // simple
+                    if (swipeVertical) v.translationY = pos
+                    else v.translationX = pos
+                    val ap = kotlin.math.abs(p)
+                    v.alpha = (1f - ap * 0.5f).coerceIn(0.25f, 1f)
+                }
+            }
         }
         invalidate()
     }
@@ -278,7 +573,7 @@ class RomasterWidgetStackView @JvmOverloads constructor(
         val startOffset = dragOffset
 
         pageAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 220L
+            duration = 280L
             interpolator = DecelerateInterpolator()
             addUpdateListener { anim ->
                 val t = anim.animatedValue as Float

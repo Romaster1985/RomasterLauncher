@@ -75,13 +75,35 @@ class LauncherPrefs(context: Context) {
         }
 
     var showDrawerButton: Boolean
-        get() = prefs.getBoolean("show_drawer_button", true)
+        get() = prefs.getBoolean("show_drawer_button", false)
         set(value) {
             prefs.edit().putBoolean("show_drawer_button", value).apply()
         }
 
+    /** "swipe" = open drawer with swipe-up; "icon" = placeable drawer shortcut. */
+    var drawerOpenMode: String
+        get() {
+            val stored = prefs.getString("drawer_open_mode", null)
+            if (stored == "swipe" || stored == "icon") return stored
+            // Fresh installs default to placeable icon; legacy button pref → swipe
+            if (!prefs.contains("drawer_open_mode") && !prefs.contains("show_drawer_button")) return "icon"
+            return if (prefs.getBoolean("show_drawer_button", false)) "swipe" else "icon"
+        }
+        set(value) {
+            val v = if (value == "icon") "icon" else "swipe"
+            prefs.edit().putString("drawer_open_mode", v).apply()
+            // Bottom-bar button is retired (Nova-style placeable icon)
+            prefs.edit().putBoolean("show_drawer_button", false).apply()
+        }
+
+    /** One-shot: HomeActivity should open drawer on the widgets tab. */
+    var pendingOpenDrawerWidgets: Boolean
+        get() = prefs.getBoolean("pending_open_drawer_widgets", false)
+        set(value) { prefs.edit().putBoolean("pending_open_drawer_widgets", value).apply() }
+
+
     var showDock: Boolean
-        get() = prefs.getBoolean("show_dock", false)
+        get() = prefs.getBoolean("show_dock", true)
         set(value) {
             prefs.edit().putBoolean("show_dock", value).apply()
         }
@@ -104,6 +126,20 @@ class LauncherPrefs(context: Context) {
             prefs.edit().putBoolean("drawer_alpha", value).apply()
         }
 
+    /** Nova-style auto categories in the app drawer. */
+    var smartFolders: Boolean
+        get() = prefs.getBoolean("smart_folders", true)
+        set(value) {
+            prefs.edit().putBoolean("smart_folders", value).apply()
+        }
+
+    /** One-shot: default desktop/dock layout already applied on first install. */
+    var defaultLayoutSeeded: Boolean
+        get() = prefs.getBoolean("default_layout_seeded", false)
+        set(value) {
+            prefs.edit().putBoolean("default_layout_seeded", value).apply()
+        }
+
         var unlockAnimationsEnabled: Boolean
         get() = prefs.getBoolean("unlock_animations", true)
         set(value) {
@@ -115,14 +151,14 @@ class LauncherPrefs(context: Context) {
      * none | bounce | zoom | squash | spin
      */
     var iconClickAnim: String
-        get() = prefs.getString("icon_click_anim", "none") ?: "none"
+        get() = prefs.getString("icon_click_anim", "squash") ?: "none"
         set(value) {
             prefs.edit().putString("icon_click_anim", value).apply()
         }
 
     var pageTransition: String
         get() {
-            val v = prefs.getString("page_transition", "simple") ?: "simple"
+            val v = prefs.getString("page_transition", "zoom_fade_slide") ?: "simple"
             return when (v) {
                 "paper", "cylinder" -> "simple"
                 else -> v
@@ -262,10 +298,12 @@ class LauncherPrefs(context: Context) {
             put("pageCount", pageCount)
             put("defaultPage", defaultPage)
             put("showDrawerButton", showDrawerButton)
+            put("drawerOpenMode", drawerOpenMode)
             put("showDock", showDock)
             put("dockAboveDrawerButton", dockAboveDrawerButton)
             put("dockGlassBorder", dockGlassBorder)
             put("drawerAlphabetical", drawerAlphabetical)
+            put("smartFolders", smartFolders)
             put("unlockAnimationsEnabled", unlockAnimationsEnabled)
             put("iconClickAnim", iconClickAnim)
             put("wallpaperScroll", wallpaperScroll)
@@ -274,6 +312,9 @@ class LauncherPrefs(context: Context) {
             put("folderColumns", folderColumns)
             put("folderRows", folderRows)
             put("hiddenPackages", JSONArray(getHiddenPackages().toList()))
+            put("liveWallpaperAsset", liveWallpaperAsset)
+            put("recentWallpaperPaths", JSONArray(recentWallpaperPaths))
+            put("defaultWallpaperApplied", defaultWallpaperApplied)
         }
     }
 
@@ -290,10 +331,12 @@ class LauncherPrefs(context: Context) {
         if (obj.has("pageCount")) pageCount = obj.getInt("pageCount")
         if (obj.has("defaultPage")) defaultPage = obj.getInt("defaultPage")
         if (obj.has("showDrawerButton")) showDrawerButton = obj.getBoolean("showDrawerButton")
+        if (obj.has("drawerOpenMode")) drawerOpenMode = obj.getString("drawerOpenMode")
         if (obj.has("showDock")) showDock = obj.getBoolean("showDock")
         if (obj.has("dockAboveDrawerButton")) dockAboveDrawerButton = obj.getBoolean("dockAboveDrawerButton")
         if (obj.has("dockGlassBorder")) dockGlassBorder = obj.getBoolean("dockGlassBorder")
         if (obj.has("drawerAlphabetical")) drawerAlphabetical = obj.getBoolean("drawerAlphabetical")
+        if (obj.has("smartFolders")) smartFolders = obj.getBoolean("smartFolders")
         if (obj.has("unlockAnimationsEnabled")) unlockAnimationsEnabled = obj.getBoolean("unlockAnimationsEnabled")
         if (obj.has("iconClickAnim")) iconClickAnim = obj.getString("iconClickAnim")
         if (obj.has("pageTransition")) pageTransition = obj.getString("pageTransition")
@@ -309,6 +352,14 @@ class LauncherPrefs(context: Context) {
             setHiddenPackages(set)
         }
         if (obj.has("wallpaperScroll")) wallpaperScroll = obj.getString("wallpaperScroll")
+        if (obj.has("liveWallpaperAsset")) liveWallpaperAsset = obj.getString("liveWallpaperAsset")
+        if (obj.has("recentWallpaperPaths")) {
+            val arr = obj.getJSONArray("recentWallpaperPaths")
+            val list = mutableListOf<String>()
+            for (i in 0 until arr.length()) list.add(arr.getString(i))
+            recentWallpaperPaths = list
+        }
+        if (obj.has("defaultWallpaperApplied")) defaultWallpaperApplied = obj.getBoolean("defaultWallpaperApplied")
         // Always force HomeActivity to pick up restored layout/settings
         pendingHomeReload = true
     }
