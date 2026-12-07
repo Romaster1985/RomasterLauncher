@@ -553,24 +553,117 @@ class HomeActivity : AppCompatActivity() {
     }
 
     private fun seedDefaultLayoutIfNeeded() {
-        if (prefs.defaultLayoutSeeded) return
+        if (prefs.defaultLayoutSeeded) {
+            // Layout already created, but Phone/Messages may have been missing
+            // on the first partial app list — try to fill the dock once more.
+            fillMissingDockEssentials()
+            return
+        }
         if (homeItems.isNotEmpty() || dockItems.isNotEmpty()) {
             prefs.defaultLayoutSeeded = true
+            fillMissingDockEssentials()
             return
         }
         if (allApps.isEmpty()) return
-        val seeded = DefaultHomeLayout.build(allApps)
+        val seeded = DefaultHomeLayout.build(this, allApps)
         if (seeded.isEmpty()) return
         homeItems = seeded.filter { !it.isDock }.toMutableList()
         dockItems = seeded.filter { it.isDock }.toMutableList()
         prefs.defaultLayoutSeeded = true
         prefs.showDock = true
-        if (prefs.drawerOpenMode != "icon") {
-            // Keep user choice if they already changed it; only force on pure first run
-        }
         try { homeRepo.saveItems(homeItems + dockItems) } catch (_: Exception) {}
-        // Ensure at least 2 pages for settings icon on page 1
         if (prefs.pageCount < 2) prefs.pageCount = 2
+        fillMissingDockEssentials()
+    }
+
+    /**
+     * If the default dock is missing stock Phone / Messages (because they were
+     * swallowed by the Google folder or the first app scan was incomplete),
+     * insert them at the start of the dock without disturbing user placements.
+     * Only runs while the dock still looks like the "factory" set (≤5 icons and
+     * still contains the drawer shortcut).
+     */
+    private fun fillMissingDockEssentials() {
+        if (allApps.isEmpty()) return
+        if (!prefs.showDock) return
+        // Don't rewrite a heavily customized dock
+        if (dockItems.size > 6) return
+        if (dockItems.none { it.isDrawerShortcut }) return
+
+        val phonePkgs = setOf(
+            "com.google.android.dialer", "com.android.dialer", "com.samsung.android.dialer",
+            "com.samsung.android.contacts", "com.android.contacts", "com.google.android.contacts"
+        )
+        val msgPkgs = setOf(
+            "com.google.android.apps.messaging", "com.android.mms", "com.samsung.android.messaging",
+            "com.android.messaging", "com.miui.mms"
+        )
+        val hasPhone = dockItems.any { it.packageName in phonePkgs }
+        val hasMsg = dockItems.any { it.packageName in msgPkgs }
+        if (hasPhone && hasMsg) return
+
+        fun findPhone(): AppInfo? {
+            try {
+                val dial = Intent(Intent.ACTION_DIAL).apply { data = android.net.Uri.parse("tel:") }
+                val pkg = packageManager.resolveActivity(dial, 0)?.activityInfo?.packageName
+                if (pkg != null) allApps.find { it.packageName == pkg }?.let { return it }
+            } catch (_: Exception) {}
+            try {
+                if (android.os.Build.VERSION.SDK_INT >= 23) {
+                    val tm = getSystemService(TELECOM_SERVICE) as? android.telecom.TelecomManager
+                    val pkg = tm?.defaultDialerPackage
+                    if (!pkg.isNullOrBlank()) allApps.find { it.packageName == pkg }?.let { return it }
+                }
+            } catch (_: Exception) {}
+            return allApps.find { it.packageName in phonePkgs }
+        }
+        fun findMsg(): AppInfo? {
+            try {
+                val pkg = android.provider.Telephony.Sms.getDefaultSmsPackage(this)
+                if (!pkg.isNullOrBlank() && pkg !in setOf("org.telegram.messenger", "com.whatsapp")) {
+                    allApps.find { it.packageName == pkg }?.let { return it }
+                }
+            } catch (_: Exception) {}
+            return allApps.find { it.packageName in msgPkgs }
+        }
+
+        var changed = false
+        if (!hasPhone) {
+            findPhone()?.let { app ->
+                if (dockItems.none { it.packageName == app.packageName }) {
+                    dockItems.add(0, HomeItem(
+                        id = java.util.UUID.randomUUID().toString(),
+                        packageName = app.packageName,
+                        activityName = app.activityName,
+                        label = app.label,
+                        isDock = true,
+                        cellX = 0, cellY = 0, screen = 0
+                    ))
+                    changed = true
+                }
+            }
+        }
+        if (!hasMsg) {
+            findMsg()?.let { app ->
+                if (dockItems.none { it.packageName == app.packageName }) {
+                    val insertAt = if (dockItems.any { it.packageName in phonePkgs }) 1 else 0
+                    dockItems.add(insertAt.coerceAtMost(dockItems.size), HomeItem(
+                        id = java.util.UUID.randomUUID().toString(),
+                        packageName = app.packageName,
+                        activityName = app.activityName,
+                        label = app.label,
+                        isDock = true,
+                        cellX = 0, cellY = 0, screen = 0
+                    ))
+                    changed = true
+                }
+            }
+        }
+        if (changed) {
+            dockItems.forEachIndexed { i, hi -> hi.cellX = i }
+            try { homeRepo.saveItems(homeItems + dockItems) } catch (_: Exception) {}
+            try { renderDock() } catch (_: Exception) {}
+        }
     }
 
     private fun loadData() {
@@ -1085,23 +1178,27 @@ class HomeActivity : AppCompatActivity() {
         var longPressArmed = false
         var dragStarted = false
 
+        // Long-press only if the finger stays still. Any movement cancels the timer
+        // (swipe / false-swipe). Drag starts only AFTER long-press has armed.
+        val stillSlop = (touchSlop * 0.45f).coerceAtLeast(4f)
+        var pressGen = longPressGeneration
         val longPressRunnable = Runnable {
-            if (!moved && draggingApp == null
-                && !isDrawerOpen && !drawerGestureActive
-                && !suppressIconInteractions && !suppressEmptyLongPress
-            ) {
-                longPressArmed = true
-                iconLongPressActive = true
-                elevateView(root)
-                root.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
-                showDesktopAppOptions(app, item, root)
-            }
+            if (pressGen != longPressGeneration) return@Runnable
+            if (moved || draggingApp != null) return@Runnable
+            if (isDrawerOpen || drawerGestureActive || pageSwipeActive) return@Runnable
+            if (suppressIconInteractions || suppressEmptyLongPress) return@Runnable
+            if (dockPageSwipeActive) return@Runnable
+            longPressArmed = true
+            iconLongPressActive = true
+            elevateView(root)
+            root.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+            showDesktopAppOptions(app, item, root)
         }
 
         root.setOnTouchListener { view, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    if (suppressIconInteractions || isDrawerOpen || drawerGestureActive) {
+                    if (suppressIconInteractions || isDrawerOpen || drawerGestureActive || pageSwipeActive) {
                         return@setOnTouchListener false
                     }
                     downX = event.rawX
@@ -1109,16 +1206,19 @@ class HomeActivity : AppCompatActivity() {
                     moved = false
                     longPressArmed = false
                     dragStarted = false
+                    pressGen = longPressGeneration
                     view.postDelayed(longPressRunnable, longPressTimeout)
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dist = hypot((event.rawX - downX).toDouble(), (event.rawY - downY).toDouble()).toFloat()
-                    if (dist > touchSlop) {
+                    // Any real movement → this is a swipe, not a long-press
+                    if (dist > stillSlop) {
                         moved = true
                         if (!longPressArmed) {
                             view.removeCallbacks(longPressRunnable)
                         } else if (!dragStarted && draggingApp == null) {
+                            // Finger stayed still long enough (armed) then moved → drag & drop
                             dragStarted = true
                             dismissCurrentPopup()
                             startDesktopDrag(app, item, view, event)
@@ -1126,11 +1226,12 @@ class HomeActivity : AppCompatActivity() {
                     }
                     true
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                MotionEvent.ACTION_UP -> {
                     view.removeCallbacks(longPressRunnable)
                     when {
                         draggingHomeItem?.id == item.id -> { /* endDrag via dispatch */ }
                         longPressArmed && !dragStarted -> {
+                            // Menu already shown by runnable; keep slight elevate
                             view.animate().scaleX(1.06f).scaleY(1.06f).translationZ(10f).setDuration(90).start()
                         }
                         !moved && !longPressArmed -> {
@@ -1141,8 +1242,21 @@ class HomeActivity : AppCompatActivity() {
                                 launchAppAnimated(app, view)
                             }
                         }
-                        else -> resetElevation(view)
+                        else -> {
+                            resetElevation(view)
+                            if (moved) iconLongPressActive = false
+                        }
                     }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    // Parent took the gesture (page/drawer swipe) — never leave a half long-press
+                    view.removeCallbacks(longPressRunnable)
+                    longPressArmed = false
+                    dragStarted = false
+                    moved = true
+                    iconLongPressActive = false
+                    resetElevation(view)
                     true
                 }
                 else -> false
@@ -1206,6 +1320,11 @@ class HomeActivity : AppCompatActivity() {
                 Toast.makeText(this, "Oculta: ${app.label}", Toast.LENGTH_SHORT).show()
             },
             onGroupClick = { groupId, view -> runIconClickAnim(view) { openDrawerGroup(groupId) } },
+            onGroupLongPress = { groupId, view -> showDrawerGroupOptions(groupId, view) },
+            onStartGroupDrag = { groupId, view, ev ->
+                dismissCurrentPopup()
+                startDrawerGroupDrag(groupId, view, ev)
+            },
             iconSizePx = size,
             columns = 4
         )
@@ -1283,13 +1402,44 @@ class HomeActivity : AppCompatActivity() {
     }
 
     /** Panel height in px; falls back to root height if not laid out yet */
+    /** Bumped whenever a swipe/drawer gesture starts so late long-press Runnables abort. */
+    private var longPressGeneration = 0
+
     private fun cancelPendingIconLongPresses() {
-        suppressIconInteractions = true
+        longPressGeneration++
         iconLongPressActive = false
-        suppressEmptyLongPress = true
-        suppressIconClick = true
         dismissCurrentPopup()
-        // Long-press runnables check suppressIconInteractions / drawerGestureActive before firing
+        // Long-press Runnables check longPressGeneration / pageSwipeActive / drawerGestureActive
+    }
+
+    /** Call at the first pixel of a page/dock/drawer swipe so icons under the finger never arm. */
+    private fun onSwipeGestureBegan() {
+        longPressGeneration++
+        iconLongPressActive = false
+        dismissCurrentPopup()
+        try { stackMenuView?.let { (it.parent as? ViewGroup)?.removeView(it) } } catch (_: Exception) {}
+        stackMenuView = null
+        cancelDrawerItemLongPresses()
+    }
+
+    /** Kill any drawer-row long-press / pending group drag while the panel is moving. */
+    private fun cancelDrawerItemLongPresses() {
+        try {
+            if (::drawerAdapter.isInitialized) drawerAdapter.cancelAllPendingLongPresses()
+        } catch (_: Exception) {}
+        try {
+            binding.appsGrid.cancelLongPress()
+            for (i in 0 until binding.appsGrid.childCount) {
+                val child = binding.appsGrid.getChildAt(i)
+                child.cancelLongPress()
+                child.isPressed = false
+                child.animate().cancel()
+                child.scaleX = 1f
+                child.scaleY = 1f
+                child.translationZ = 0f
+                child.parent?.requestDisallowInterceptTouchEvent(false)
+            }
+        } catch (_: Exception) {}
     }
 
     /**
@@ -1698,7 +1848,7 @@ class HomeActivity : AppCompatActivity() {
         } else {
             applyDrawerOpenVisual(binding.drawerPanel.translationY)
         }
-        binding.btnOpenDrawer.visibility = View.INVISIBLE
+        binding.btnOpenDrawer.visibility = View.GONE
         binding.drawerPanel.animate().cancel()
         binding.drawerPanel.animate()
             .translationY(0f)
@@ -1747,32 +1897,62 @@ class HomeActivity : AppCompatActivity() {
         suppressEmptyLongPress = true
         suppressIconInteractions = true
         dismissCurrentPopup()
+        cancelDrawerItemLongPresses()
         clearDrawerSearchAndKeyboard()
-        // Already closed — run callback immediately
+        // Already closed — unlock desktop and run callback immediately
         if (!isDrawerOpen && binding.drawerPanel.visibility != View.VISIBLE) {
+            forceUnlockDesktopTouches()
             onClosed?.invoke()
             return
         }
         val h = drawerHeight()
         binding.drawerPanel.animate().cancel()
+        // While animating out, stop accepting touches on the panel so the finger-up
+        // and the next tap go to the desktop underneath.
+        binding.drawerPanel.isClickable = false
+        binding.drawerPanel.isFocusable = false
         binding.drawerPanel.animate()
             .translationY(h)
             .alpha(0f)
-            .setDuration(260)
+            .setDuration(220)
             .setInterpolator(DecelerateInterpolator(1.4f))
             .withEndAction {
                 isDrawerOpen = false
                 binding.drawerPanel.visibility = View.GONE
-                // Ensure closed panel cannot intercept the next touch
                 binding.drawerPanel.isClickable = false
                 binding.drawerPanel.isFocusable = false
+                binding.drawerPanel.translationY = h
+                binding.drawerPanel.alpha = 0f
                 applyDrawerOpenVisual(h)
                 applyDrawerButtonVisibility()
-                drawerGestureActive = false
-                releaseIconInteractionBlock(120)
+                forceUnlockDesktopTouches()
                 onClosed?.invoke()
             }
             .start()
+    }
+
+    /** Clears every flag that can swallow the first desktop tap after drawer/folder. */
+    private fun forceUnlockDesktopTouches() {
+        releaseIconBlockRunnable?.let { binding.homeRoot.removeCallbacks(it) }
+        releaseIconBlockRunnable = null
+        longPressGeneration++
+        isDrawerOpen = false
+        drawerGestureActive = false
+        folderDragInProgress = false
+        drawerOpeningFromClosed = false
+        iconLongPressActive = false
+        suppressEmptyLongPress = false
+        suppressIconInteractions = false
+        // One-frame click suppress only (same finger-up that closed the drawer)
+        suppressIconClick = true
+        binding.homeRoot.post {
+            suppressIconClick = false
+        }
+        try {
+            binding.drawerPanel.visibility = View.GONE
+            binding.drawerPanel.isClickable = false
+            binding.drawerPanel.isFocusable = false
+        } catch (_: Exception) {}
     }
 
     private fun flingDrawer(velocityY: Float) {
@@ -1805,7 +1985,7 @@ class HomeActivity : AppCompatActivity() {
                     suppressEmptyLongPress = true
                 }
                 .start()
-            binding.btnOpenDrawer.visibility = View.INVISIBLE
+            binding.btnOpenDrawer.visibility = View.GONE
         } else {
             // Closing: keep isDrawerOpen until panel is gone
             suppressIconInteractions = true
@@ -1825,8 +2005,7 @@ class HomeActivity : AppCompatActivity() {
                     binding.drawerPanel.isFocusable = false
                     applyDrawerOpenVisual(h)
                     applyDrawerButtonVisibility()
-                    drawerGestureActive = false
-                    releaseIconInteractionBlock(120)
+                    forceUnlockDesktopTouches()
                 }
                 .start()
         }
@@ -1935,16 +2114,23 @@ class HomeActivity : AppCompatActivity() {
                             dismissStackMenu()
                         }
                     } else if (
-                        iconLongPressActive &&
                         draggingApp == null &&
                         resizingWidgetId == null &&
                         currentPopup == null &&
-                        !touchStartedOnWidgetStack && !touchStartedOnGifSwipe
+                        !touchStartedOnWidgetStack && !touchStartedOnGifSwipe &&
+                        !isDrawerOpen && folderOverlay == null &&
+                        (iconLongPressActive || suppressIconInteractions || suppressEmptyLongPress)
                     ) {
-                        // Safety net: clear a stuck long-press lock from a previous gesture
-                        FileLogger.log("WidgetStack", "safety clear stuck iconLongPressActive")
+                        // Safety net: clear stuck locks (e.g. after folder→desktop drag left
+                        // suppressIconInteractions true because drawer was force-closed).
+                        FileLogger.log(
+                            "Touch",
+                            "safety clear stuck locks lp=$iconLongPressActive " +
+                                "suppressI=$suppressIconInteractions suppressE=$suppressEmptyLongPress"
+                        )
                         iconLongPressActive = false
                         suppressEmptyLongPress = false
+                        suppressIconInteractions = false
                     }
 
                     if (touchStartedOnDock) {
@@ -1972,6 +2158,7 @@ class HomeActivity : AppCompatActivity() {
                         // Require clearer horizontal intent so long-press can still fire
                         if (!dockPageSwipeActive && abs(dx) > touchSlop * 2.2f && abs(dx) > abs(dy) * 1.5f) {
                             dockPageSwipeActive = true
+                            onSwipeGestureBegan()
                             suppressEmptyLongPress = true
                             binding.desktopContainer.cancelLongPress()
                             // Cancel any dock-icon long-press callbacks (user is swiping pages)
@@ -2012,6 +2199,7 @@ class HomeActivity : AppCompatActivity() {
                         abs(dx) > touchSlop * 2 && abs(dx) > abs(dy) * 1.2f
                     ) {
                         pageSwipeActive = true
+                        onSwipeGestureBegan()
                         suppressEmptyLongPress = true
                         binding.desktopContainer.cancelLongPress()
                         overviewOverlay?.cancelLongPress()
@@ -2026,10 +2214,17 @@ class HomeActivity : AppCompatActivity() {
                     }
 
                     // ── Drawer open/close + notifications (not on dock / not on widget stack) ──
-                    if (currentPopup == null && !iconLongPressActive && draggingApp == null &&
-                        !touchStartedOnDock && !touchStartedOnWidgetStack && !touchStartedOnGifSwipe && !isOverviewMode && !pageSwipeActive
+                    if (currentPopup == null && !touchStartedOnDock && !touchStartedOnWidgetStack &&
+                        !touchStartedOnGifSwipe && !isOverviewMode && !pageSwipeActive
                     ) {
-                        if (!drawerGestureActive) {
+                        // As soon as the finger moves vertically while the drawer is open,
+                        // kill any pending long-press on grid items so a folder/app cannot
+                        // arm a drag mid-close (even before we claim the gesture).
+                        if (isDrawerOpen && !drawerGestureActive && abs(dy) > touchSlop * 0.5f && abs(dy) > abs(dx)) {
+                            cancelDrawerItemLongPresses()
+                            iconLongPressActive = false
+                        }
+                        if (!drawerGestureActive && draggingApp == null) {
                             if (!isDrawerOpen && dy > touchSlop * 4 && abs(dy) > abs(dx) * 1.5f) {
                                 openNotificationShade()
                                 drawerTouchStartY = ev.rawY
@@ -2042,10 +2237,13 @@ class HomeActivity : AppCompatActivity() {
                                 } else {
                                     !binding.appsGrid.canScrollVertically(-1)
                                 }
-                                if (atTop) startDrawerGesture(opening = false)
+                                if (atTop) {
+                                    startDrawerGesture(opening = false)
+                                }
                             }
                         }
                         if (drawerGestureActive) {
+                            // Consume even if a drag had started — we already abort it in startDrawerGesture
                             updateDrawerGesture(ev.rawY)
                             return true
                         }
@@ -3190,8 +3388,14 @@ class HomeActivity : AppCompatActivity() {
 
     private fun startDrawerGesture(opening: Boolean) {
         drawerGestureActive = true
+        onSwipeGestureBegan()
         suppressEmptyLongPress = true
         cancelPendingIconLongPresses()
+        cancelDrawerItemLongPresses()
+        // If a drawer long-press already spawned a half-drag, abort it
+        if (draggingApp != null || draggingHomeItem != null) {
+            try { abortActiveDrag() } catch (_: Exception) {}
+        }
         drawerOpeningFromClosed = opening
         val h = drawerHeight()
 
@@ -3200,7 +3404,7 @@ class HomeActivity : AppCompatActivity() {
             binding.drawerPanel.isClickable = true
             binding.drawerPanel.isFocusable = true
             applyDrawerOpenVisual(h) // ty=h → alpha 0
-            binding.btnOpenDrawer.visibility = View.INVISIBLE
+            binding.btnOpenDrawer.visibility = View.GONE
             drawerStartTy = h
         } else {
             drawerStartTy = binding.drawerPanel.translationY
@@ -3225,6 +3429,7 @@ class HomeActivity : AppCompatActivity() {
         // Keep drawerGestureActive = true until fling/bounce endAction clears it.
         // Clearing early let desktop icons arm long-press (haptic) under the finger
         // and ate the next tap.
+        onSwipeGestureBegan()
         suppressIconInteractions = true
         suppressEmptyLongPress = true
         dismissCurrentPopup()
@@ -3248,7 +3453,12 @@ class HomeActivity : AppCompatActivity() {
     // ───────────────────────────── Drag & Drop ─────────────────────────────
 
     private fun startDrawerDrag(app: AppInfo, sourceView: View, event: MotionEvent) {
-        if (draggingApp != null) return
+        // Never start a drag while the drawer is being closed/opened by a swipe
+        if (drawerGestureActive || !isDrawerOpen) return
+        if (draggingApp != null) {
+            // Stale drag state from a previous group/app drop — force clean then continue
+            cleanupDrag()
+        }
         draggingApp = app
         draggingHomeItem = null
         // Icons always occupy 1 cell — never inherit leftover widget spans
@@ -3410,9 +3620,11 @@ class HomeActivity : AppCompatActivity() {
 
         val cellX: Int
         val cellY: Int
-        if (draggingHomeItem == null) {
-            // New item from drawer / widget picker: cell under the finger on the desktop grid
-            // so the blue highlight sits under the drag shadow (same as desktop reposition).
+        // New items from drawer (apps or pending smart-folder) use absolute cell under finger.
+        // Existing desktop items use relative cell steps from their origin.
+        val isNewFromDrawer = draggingHomeItem == null ||
+            draggingHomeItem?.id?.startsWith("pending_drawer_folder_") == true
+        if (isNewFromDrawer) {
             val deskLoc = IntArray(2)
             binding.desktopContainer.getLocationOnScreen(deskLoc)
             val localX = rawX - deskLoc[0]
@@ -3420,7 +3632,6 @@ class HomeActivity : AppCompatActivity() {
             cellX = (localX / cw).toInt().coerceIn(0, maxX)
             cellY = (localY / ch).toInt().coerceIn(0, maxY)
         } else {
-            // Existing icon/folder/widget: cell-by-cell from origin (one cell of travel → one step)
             val dCellsX = kotlin.math.round((rawX - dragStartRawX) / cw).toInt()
             val dCellsY = kotlin.math.round((rawY - dragStartRawY) / ch).toInt()
             cellX = (dragOriginCellX + dCellsX).coerceIn(0, maxX)
@@ -3452,6 +3663,22 @@ class HomeActivity : AppCompatActivity() {
             }
         }
         scheduleEdgePageFlip(rawX)
+    }
+
+    /** Cancels an in-progress drag without placing the item (used when drawer swipe wins). */
+    private fun abortActiveDrag() {
+        try { dragShadow?.let { (it.parent as? ViewGroup)?.removeView(it) } } catch (_: Exception) {}
+        dragShadow = null
+        try { dropOverlay?.let { (it.parent as? ViewGroup)?.removeView(it) } } catch (_: Exception) {}
+        dropOverlay = null
+        draggingApp = null
+        draggingHomeItem = null
+        folderDragInProgress = false
+        iconLongPressActive = false
+        suppressEmptyLongPress = false
+        suppressIconInteractions = false
+        dismissCurrentPopup()
+        if (folderOverlay != null) forceCloseFolderOverlay()
     }
 
     private fun endDrag(rawX: Float, rawY: Float) {
@@ -3501,9 +3728,42 @@ class HomeActivity : AppCompatActivity() {
                 return
             }
         }
-        val cell = lastDropCell ?: Point(0, 0)
-        var cellX = cell.x
-        var cellY = cell.y
+        // Always resolve the drop cell from the FINAL finger position for new items
+        // (drawer apps / pending folders). lastDropCell can still be A1 if the only
+        // highlight update happened while the finger was still over the drawer panel.
+        // Existing desktop items keep relative tracking via lastDropCell when present.
+        calculateMetrics()
+        val spanX = dragOriginSpanX.coerceAtLeast(1).coerceAtMost(columns.coerceAtLeast(1))
+        val spanY = dragOriginSpanY.coerceAtLeast(1).coerceAtMost(rows.coerceAtLeast(1))
+        val maxX = (columns - spanX).coerceAtLeast(0)
+        val maxY = (rows - spanY).coerceAtLeast(0)
+        val cw = cellWidth.coerceAtLeast(1f)
+        val ch = cellHeight.coerceAtLeast(1f)
+        val isNewFromDrawer = draggingHomeItem == null ||
+            draggingHomeItem?.id?.startsWith("pending_drawer_folder_") == true
+        var cellX: Int
+        var cellY: Int
+        if (isNewFromDrawer || lastDropCell == null) {
+            val deskLoc = IntArray(2)
+            binding.desktopContainer.getLocationOnScreen(deskLoc)
+            val localX = rawX - deskLoc[0]
+            val localY = rawY - deskLoc[1]
+            cellX = (localX / cw).toInt().coerceIn(0, maxX)
+            cellY = (localY / ch).toInt().coerceIn(0, maxY)
+        } else {
+            cellX = lastDropCell!!.x.coerceIn(0, maxX)
+            cellY = lastDropCell!!.y.coerceIn(0, maxY)
+        }
+        lastDropCell = Point(cellX, cellY)
+        // Tear down the overlay IMMEDIATELY so it cannot redraw A1 (or any cell) on the
+        // next frame while placement / drop animation runs.
+        try {
+            dropOverlay?.let { o ->
+                o.visibility = View.GONE
+                (o.parent as? ViewGroup)?.removeView(o)
+            }
+        } catch (_: Exception) {}
+        dropOverlay = null
         // Dropping a Romaster custom widget (stack / gif) from the picker
         val customType = pendingDragCustomType
         if (customType != null) {
@@ -3542,7 +3802,7 @@ class HomeActivity : AppCompatActivity() {
         val existingItem = draggingHomeItem
 
         if (existingItem != null && existingItem.isFolder) {
-            // Moving a folder — just reposition
+            // Moving a folder or placing a copy dragged from the drawer
             if (isCellOccupied(cellX, cellY, excludeId = existingItem.id)) {
                 val free = findNearestFreeCell(cellX, cellY, excludeId = existingItem.id)
                 if (free != null) { cellX = free.x; cellY = free.y }
@@ -3551,7 +3811,13 @@ class HomeActivity : AppCompatActivity() {
             existingItem.cellX = cellX
             existingItem.cellY = cellY
             existingItem.screen = currentPage
+            existingItem.isDock = false
+            if (homeItems.none { it.id == existingItem.id }) {
+                homeItems.add(existingItem)
+            }
             saveAllItems()
+            desktopNeedsFullRender = true
+            renderDesktop()
         } else if (existingItem != null && existingItem.isDrawerShortcut) {
             // Move drawer shortcut across pages / from dock → desktop
             if (isCellOccupied(cellX, cellY, excludeId = existingItem.id)) {
@@ -3670,23 +3936,18 @@ class HomeActivity : AppCompatActivity() {
             return
         }
 
-        // Animate drop into cell center (grid mode)
+        // Animate drop into cell center (grid mode). Overlay is already torn down so
+        // compute the target from desktopContainer + cell metrics (never flash A1).
         val shadow = dragShadow
-        if (shadow != null && cellWidth > 0) {
-            val overlay = dropOverlay
-            val targetCenterX: Float
-            val targetCenterY: Float
-            if (overlay != null) {
-                val ol = IntArray(2)
-                overlay.getLocationOnScreen(ol)
-                val rl = IntArray(2)
-                binding.homeRoot.getLocationOnScreen(rl)
-                targetCenterX = (ol[0] - rl[0]) + cellX * cellWidth + cellWidth / 2f - shadow.width / 2f
-                targetCenterY = (ol[1] - rl[1]) + cellY * cellHeight + cellHeight / 2f - shadow.height / 2f
-            } else {
-                targetCenterX = shadow.x
-                targetCenterY = shadow.y
-            }
+        if (shadow != null && cellWidth > 0f && cellHeight > 0f) {
+            val deskLoc = IntArray(2)
+            binding.desktopContainer.getLocationOnScreen(deskLoc)
+            val rootLoc = IntArray(2)
+            binding.homeRoot.getLocationOnScreen(rootLoc)
+            val targetCenterX =
+                (deskLoc[0] - rootLoc[0]) + cellX * cellWidth + cellWidth / 2f - shadow.width / 2f
+            val targetCenterY =
+                (deskLoc[1] - rootLoc[1]) + cellY * cellHeight + cellHeight / 2f - shadow.height / 2f
             shadow.animate()
                 .x(targetCenterX)
                 .y(targetCenterY)
@@ -3764,100 +4025,257 @@ class HomeActivity : AppCompatActivity() {
         folderDragInProgress = false
         suppressEmptyLongPress = false
         iconLongPressActive = false
+        // Critical: folder→desktop drag can leave this true if drawer was open
+        suppressIconInteractions = false
         dismissStackMenu()
-        // Close hidden folder overlay after a folder drag
-        if (folderOverlay != null && folderOverlay?.alpha == 0f) {
-            closeFolderOverlay()
+        // Always kill any leftover folder overlay after a drag (no alpha race)
+        if (folderOverlay != null) {
+            forceCloseFolderOverlay()
         }
     }
 
     private fun submitDrawerApps(apps: List<AppInfo>) {
         rebuildAppIndex()
         val hidden = prefs.getHiddenPackages()
+        val visibleApps = apps.filter { it.packageName !in hidden }
+        // Persist / refresh Smart Folders as real drawer groups
         val groups = try {
             if (!::drawerGroupStore.isInitialized) emptyList()
-            else drawerGroupStore.load().filter { it.enabled && it.members.isNotEmpty() }
-        } catch (_: Exception) { emptyList() }
-        // Apps already inside a drawer group must not appear loose in the drawer
+            else {
+                SmartFolders.syncToStore(drawerGroupStore, visibleApps, enabled = prefs.smartFolders)
+                drawerGroupStore.load().filter { it.enabled && it.members.isNotEmpty() }
+            }
+        } catch (_: Exception) {
+            try { drawerGroupStore.load().filter { it.enabled && it.members.isNotEmpty() } }
+            catch (_: Exception) { emptyList() }
+        }
         val groupedKeys = groups.flatMap { g ->
             g.members.map { "${it.packageName}/${it.activityName}" }
-        }.toMutableSet()
+        }.toSet()
         val groupRows = mutableListOf<AppIconAdapter.Row.Group>()
         val size = if (drawerIconPx > 0) drawerIconPx else (52 * resources.displayMetrics.density).toInt()
-        // User-defined groups first
         for (g in groups) {
             val previewMembers = g.members.take(4)
+            val displayName = if (g.isSmart) "✦ ${g.name}" else g.name
             val fakeFolder = HomeItem(
                 id = g.id,
                 packageName = "",
                 activityName = "",
-                label = g.name,
+                label = displayName,
                 cellX = 0, cellY = 0, screen = 0,
                 isFolder = true,
-                folderName = g.name,
+                folderName = displayName,
                 folderMembers = previewMembers.toMutableList()
             )
             val icon = createFolderPreviewDrawable(fakeFolder, size)
-            groupRows += AppIconAdapter.Row.Group(g.id, g.name, icon)
+            groupRows += AppIconAdapter.Row.Group(g.id, displayName, icon)
         }
-        // Smart Folders (Nova-style auto categories) — virtual ids prefix "smart:"
-        if (prefs.smartFolders) {
-            val remaining = apps.filter {
-                it.packageName !in hidden &&
-                    "${it.packageName}/${it.activityName}" !in groupedKeys
-            }
-            for ((cat, members) in SmartFolders.buildGroups(remaining, minApps = 2)) {
-                val fm = members.take(4).map {
-                    FolderMember(it.packageName, it.activityName, it.label)
-                }.toMutableList()
-                members.forEach { groupedKeys += "${it.packageName}/${it.activityName}" }
-                val fakeFolder = HomeItem(
-                    id = "smart:" + cat.id,
-                    packageName = "",
-                    activityName = "",
-                    label = cat.name,
-                    cellX = 0, cellY = 0, screen = 0,
-                    isFolder = true,
-                    folderName = cat.name,
-                    folderMembers = fm
-                )
-                val icon = createFolderPreviewDrawable(fakeFolder, size)
-                groupRows += AppIconAdapter.Row.Group("smart:" + cat.id, cat.name, icon)
-            }
-        }
-        val visible = apps.filter {
-            it.packageName !in hidden &&
-                "${it.packageName}/${it.activityName}" !in groupedKeys
+        val visible = visibleApps.filter {
+            "${it.packageName}/${it.activityName}" !in groupedKeys
         }
         drawerAdapter.submitAppsWithGroups(groupRows, visible, alphabetical = prefs.drawerAlphabetical)
     }
 
-    private fun openDrawerGroup(groupId: String) {
-        // Smart folder virtual group
-        if (groupId.startsWith("smart:")) {
-            val catId = groupId.removePrefix("smart:")
-            val hidden = prefs.getHiddenPackages()
-            val remaining = allApps.filter { it.packageName !in hidden }
-            val built = SmartFolders.buildGroups(remaining, minApps = 2)
-            val match = built.find { it.first.id == catId } ?: return
-            val (cat, members) = match
-            val folderItem = HomeItem(
-                id = "drawer_group_smart_" + cat.id,
-                packageName = "",
-                activityName = "",
-                label = cat.name,
-                cellX = 0,
-                cellY = 0,
-                screen = currentPage,
-                isFolder = true,
-                folderName = cat.name,
-                folderMembers = members.map {
-                    FolderMember(it.packageName, it.activityName, it.label)
-                }.toMutableList()
+    /**
+     * Long-press a drawer group (Smart Folder or user group) → copy as a desktop folder.
+     * Drag shadow follows the finger; drop on desktop creates a new HomeItem folder.
+     */
+
+    /**
+     * Contextual menu for a drawer group/smart folder.
+     * Long-press shows this; moving the finger afterwards starts drag-to-desktop.
+     */
+    private fun showDrawerGroupOptions(groupId: String, anchor: View) {
+        val group = try { drawerGroupStore.load().find { it.id == groupId } } catch (_: Exception) { null }
+        if (group == null) return
+        dismissCurrentPopup()
+        iconLongPressActive = true
+        suppressEmptyLongPress = true
+        val density = resources.displayMetrics.density
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((16 * density).toInt(), (10 * density).toInt(), (16 * density).toInt(), (10 * density).toInt())
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 12f * density
+                setColor(0xEE1A1A1A.toInt())
+            }
+            elevation = 24f * density
+        }
+        fun addRow(label: String, action: () -> Unit) {
+            panel.addView(TextView(this).apply {
+                text = label
+                textSize = 15f
+                setTextColor(0xFFFFFFFF.toInt())
+                setPadding((8 * density).toInt(), (14 * density).toInt(), (8 * density).toInt(), (14 * density).toInt())
+                isClickable = true
+                setOnClickListener {
+                    dismissCurrentPopup()
+                    iconLongPressActive = false
+                    action()
+                }
+            })
+        }
+        val title = if (group.isSmart) "✦ ${group.name}" else group.name
+        panel.addView(TextView(this).apply {
+            text = title
+            textSize = 13f
+            setTextColor(0xFF90CAF9.toInt())
+            setPadding((8 * density).toInt(), (6 * density).toInt(), (8 * density).toInt(), (10 * density).toInt())
+        })
+        addRow("Abrir") { openDrawerGroup(groupId) }
+        addRow("Agregar al escritorio") { startDrawerGroupDrag(groupId, anchor, null) }
+        addRow("Editar nombre") {
+            val input = android.widget.EditText(this).apply {
+                setText(group.name.removePrefix("✦ ").trim())
+                setSelectAllOnFocus(true)
+            }
+            android.app.AlertDialog.Builder(this)
+                .setTitle("Nombre del grupo")
+                .setView(input)
+                .setPositiveButton("Guardar") { _, _ ->
+                    val newName = input.text?.toString()?.trim().orEmpty()
+                    if (newName.isNotBlank()) {
+                        try {
+                            val groups = drawerGroupStore.load().toMutableList()
+                            val g = groups.find { it.id == groupId } ?: return@setPositiveButton
+                            // Keep smartCategory; only display name changes
+                            val idx = groups.indexOfFirst { it.id == groupId }
+                            if (idx >= 0) {
+                                groups[idx] = g.copy(name = newName)
+                                drawerGroupStore.save(groups)
+                                submitDrawerApps(allApps)
+                            }
+                        } catch (_: Exception) {}
+                    }
+                }
+                .setNegativeButton("Cancelar", null)
+                .show()
+        }
+        if (group.isSmart) {
+            addRow("Desactivar grupo") {
+                try {
+                    val groups = drawerGroupStore.load().toMutableList()
+                    val idx = groups.indexOfFirst { it.id == groupId }
+                    if (idx >= 0) {
+                        groups[idx] = groups[idx].copy(enabled = false)
+                        drawerGroupStore.save(groups)
+                        submitDrawerApps(allApps)
+                        Toast.makeText(this, "Grupo desactivado", Toast.LENGTH_SHORT).show()
+                    }
+                } catch (_: Exception) {}
+            }
+        } else {
+            addRow("Eliminar grupo") {
+                try {
+                    val groups = drawerGroupStore.load().filter { it.id != groupId }
+                    drawerGroupStore.save(groups)
+                    submitDrawerApps(allApps)
+                } catch (_: Exception) {}
+            }
+        }
+        val overlay = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
             )
-            openFolder(folderItem)
+            setBackgroundColor(0x00000000)
+            isClickable = true
+            setOnClickListener {
+                dismissCurrentPopup()
+                iconLongPressActive = false
+            }
+            elevation = 80f * density
+        }
+        val loc = IntArray(2)
+        anchor.getLocationOnScreen(loc)
+        val rootLoc = IntArray(2)
+        binding.homeRoot.getLocationOnScreen(rootLoc)
+        val lp = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        )
+        lp.leftMargin = (loc[0] - rootLoc[0]).coerceAtLeast(8)
+        lp.topMargin = (loc[1] - rootLoc[1] + anchor.height + (4 * density).toInt()).coerceAtLeast(8)
+        overlay.addView(panel, lp)
+        (binding.homeRoot as ViewGroup).addView(overlay)
+        stackMenuView = overlay
+    }
+
+    private fun startDrawerGroupDrag(groupId: String, sourceView: View, event: MotionEvent? = null) {
+        // Same guards as startDrawerDrag: never start mid-swipe or while another drag is live.
+        if (drawerGestureActive) return
+        if (draggingApp != null) return
+        val group = try { drawerGroupStore.load().find { it.id == groupId } } catch (_: Exception) { null } ?: return
+        if (group.members.isEmpty()) {
+            Toast.makeText(this, "El grupo está vacío", Toast.LENGTH_SHORT).show()
             return
         }
+        dismissCurrentPopup()
+        // Transient folder that will be placed on drop
+        val folder = HomeItem(
+            id = "pending_drawer_folder_" + java.util.UUID.randomUUID().toString().take(8),
+            packageName = "",
+            activityName = "",
+            label = group.name,
+            screen = currentPage,
+            cellX = 0,
+            cellY = 0,
+            isFolder = true,
+            folderName = group.name.removePrefix("✦ ").trim().ifBlank { group.name },
+            folderMembers = group.members.map {
+                FolderMember(it.packageName, it.activityName, it.label)
+            }.toMutableList()
+        )
+        val density = resources.displayMetrics.density
+        val iconSize = if (desktopIconPx > 0) desktopIconPx else if (drawerIconPx > 0) drawerIconPx else (52 * density).toInt()
+        val preview = createFolderPreviewDrawable(folder, iconSize)
+        val fake = AppInfo(
+            packageName = "folder",
+            activityName = folder.id,
+            label = folder.folderName,
+            icon = preview
+        )
+        // Finger position NOW (do not wait for drawer close — otherwise MOVE/UP are lost)
+        val loc = IntArray(2)
+        sourceView.getLocationOnScreen(loc)
+        val rawX = event?.rawX ?: (loc[0] + sourceView.width / 2f)
+        val rawY = event?.rawY ?: (loc[1] + sourceView.height / 2f)
+
+        calculateMetrics()
+        draggingHomeItem = folder
+        draggingApp = fake
+        // New item from drawer → absolute cell under finger (not relative from 0,0)
+        dragOriginCellX = 0
+        dragOriginCellY = 0
+        dragOriginSpanX = 1
+        dragOriginSpanY = 1
+        dragStartRawX = rawX
+        dragStartRawY = rawY
+        dragGrabOffsetX = iconSize / 2f
+        dragGrabOffsetY = iconSize / 2f
+        iconLongPressActive = true
+        suppressEmptyLongPress = true
+        folderDragInProgress = true
+
+        dragShadow = ImageView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(iconSize, iconSize)
+            setImageDrawable(preview)
+            elevation = 40f * density
+            scaleX = 1.14f
+            scaleY = 1.14f
+            alpha = 0.95f
+        }
+        (binding.homeRoot as ViewGroup).addView(dragShadow)
+        moveDragShadow(rawX, rawY)
+        ensureDropOverlay()
+        updateDropHighlight(rawX, rawY)
+        try { sourceView.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS) } catch (_: Exception) {}
+
+        // Close drawer after drag is already live so dispatchTouchEvent keeps tracking MOVE/UP
+        if (isDrawerOpen) closeDrawerAnimated()
+    }
+
+    private fun openDrawerGroup(groupId: String) {
         val group = try { drawerGroupStore.load().find { it.id == groupId } } catch (_: Exception) { null }
         if (group == null) return
         // Open folder overlay ON TOP of the drawer (do not close drawer)
@@ -4120,13 +4538,18 @@ class HomeActivity : AppCompatActivity() {
                     val dx = ev.rawX - downX
                     val dy = ev.rawY - downY
                     val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
-                    // Only cancel pending long-press if this is clearly a horizontal dock-page swipe
-                    if (!armed && dist > touchSlop && abs(dx) > abs(dy) * 1.3f && abs(dx) > touchSlop * 1.5f) {
+                    val stillSlop = (touchSlop * 0.45f).coerceAtLeast(4f)
+                    // Any movement before long-press arms → this is a swipe (dock page or false swipe)
+                    if (!armed && dist > stillSlop) {
                         canceled = true
                         v.handler?.removeCallbacks(arm)
-                        return@OnTouchListener false
+                        // Let parent handle horizontal dock paging when clearly horizontal
+                        if (abs(dx) > abs(dy) * 1.1f) {
+                            return@OnTouchListener false
+                        }
+                        return@OnTouchListener true
                     }
-                    // Move after menu → drag mode (any direction)
+                    // Move AFTER long-press armed → drag & drop
                     if (armed && !started && dist > touchSlop && draggingApp == null) {
                         started = true
                         v.handler?.removeCallbacks(arm)
@@ -4135,7 +4558,16 @@ class HomeActivity : AppCompatActivity() {
                     }
                     true
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                MotionEvent.ACTION_CANCEL -> {
+                    v.handler?.removeCallbacks(arm)
+                    armed = false
+                    started = false
+                    canceled = true
+                    iconLongPressActive = false
+                    resetElevation(v)
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
                     v.handler?.removeCallbacks(arm)
                     val dist = hypot((ev.rawX - downX).toDouble(), (ev.rawY - downY).toDouble()).toFloat()
                     when {
@@ -5145,22 +5577,23 @@ class HomeActivity : AppCompatActivity() {
         var moved = false
         var longPressArmed = false
         var dragStarted = false
+        val stillSlop = (touchSlop * 0.45f).coerceAtLeast(4f)
+        var pressGen = longPressGeneration
         val longPressRunnable = Runnable {
-            if (!moved && draggingApp == null
-                && !isDrawerOpen && !drawerGestureActive
-                && !suppressIconInteractions && !suppressEmptyLongPress
-            ) {
-                longPressArmed = true
-                iconLongPressActive = true
-                elevateView(root)
-                root.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
-                showDrawerShortcutOptions(item, root, fromDock = false)
-            }
+            if (pressGen != longPressGeneration) return@Runnable
+            if (moved || draggingApp != null) return@Runnable
+            if (isDrawerOpen || drawerGestureActive || pageSwipeActive) return@Runnable
+            if (suppressIconInteractions || suppressEmptyLongPress) return@Runnable
+            longPressArmed = true
+            iconLongPressActive = true
+            elevateView(root)
+            root.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+            showDrawerShortcutOptions(item, root, fromDock = false)
         }
         root.setOnTouchListener { view, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    if (suppressIconInteractions || isDrawerOpen || drawerGestureActive) {
+                    if (suppressIconInteractions || isDrawerOpen || drawerGestureActive || pageSwipeActive) {
                         return@setOnTouchListener false
                     }
                     downX = event.rawX
@@ -5168,33 +5601,42 @@ class HomeActivity : AppCompatActivity() {
                     moved = false
                     longPressArmed = false
                     dragStarted = false
+                    pressGen = longPressGeneration
                     view.handler?.postDelayed(longPressRunnable, longPressTimeout)
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = event.rawX - downX
-                    val dy = event.rawY - downY
-                    val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
-                    if (dist > touchSlop) {
+                    val dist = hypot((event.rawX - downX).toDouble(), (event.rawY - downY).toDouble()).toFloat()
+                    if (dist > stillSlop) {
                         moved = true
-                        view.handler?.removeCallbacks(longPressRunnable)
-                    }
-                    if (longPressArmed && !dragStarted && dist > touchSlop && draggingApp == null) {
-                        dragStarted = true
-                        dismissCurrentPopup()
-                        startDesktopDrag(fakeApp, item, view, event)
+                        if (!longPressArmed) {
+                            view.handler?.removeCallbacks(longPressRunnable)
+                        } else if (!dragStarted && draggingApp == null) {
+                            dragStarted = true
+                            dismissCurrentPopup()
+                            startDesktopDrag(fakeApp, item, view, event)
+                        }
                     }
                     true
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                MotionEvent.ACTION_UP -> {
                     view.handler?.removeCallbacks(longPressRunnable)
-                    if (!moved && !longPressArmed && event.actionMasked == MotionEvent.ACTION_UP) {
+                    if (!moved && !longPressArmed) {
                         runIconClickAnim(image, modeOverride = item.drawerClickAnim.ifBlank { null }) { openDrawerAnimated() }
                     }
                     if (!(longPressArmed && draggingApp == null) && !dragStarted) {
                         iconLongPressActive = false
                         resetElevation(root)
                     }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    view.handler?.removeCallbacks(longPressRunnable)
+                    longPressArmed = false
+                    dragStarted = false
+                    moved = true
+                    iconLongPressActive = false
+                    resetElevation(root)
                     true
                 }
                 else -> false
@@ -5215,7 +5657,7 @@ class HomeActivity : AppCompatActivity() {
     }
 
     private fun placeClockWidget() {
-        val sx = 4.coerceAtMost(columns.coerceAtLeast(1))
+        val sx = 5.coerceAtMost(columns.coerceAtLeast(1))
         val sy = 2.coerceAtMost(rows.coerceAtLeast(1))
         val free = findFreeCellForSpan(sx, sy)
             ?: run {
@@ -5463,7 +5905,7 @@ class HomeActivity : AppCompatActivity() {
             private var stackPagingActive = false
             private val arm = Runnable {
                 if (resizingWidgetId != null) return@Runnable
-                if (stackPagingActive) return@Runnable
+                if (stackPagingActive || pageSwipeActive || drawerGestureActive) return@Runnable
                 if (draggingApp != null || isDrawerOpen || suppressIconInteractions) return@Runnable
                 if (currentPopup != null) return@Runnable
                 longPressArmed = true
@@ -5502,17 +5944,26 @@ class HomeActivity : AppCompatActivity() {
                     }
                     MotionEvent.ACTION_MOVE -> {
                         val dist = hypot((ev.rawX - downX).toDouble(), (ev.rawY - downY).toDouble()).toFloat()
-                        if (!longPressArmed && dist > touchSlop) {
+                        if (!longPressArmed && dist > touchSlop * 0.45f) {
                             removeCallbacks(arm)
                         }
                         // After long-press, we own all further motion (menu → drag)
                         if (longPressArmed) return true
                     }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    MotionEvent.ACTION_UP -> {
                         removeCallbacks(arm)
                         if (!longPressArmed) iconLongPressActive = false
                         stackPagingActive = false
                         if (!dragStarted) stackViewRef?.pagingLocked = false
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        removeCallbacks(arm)
+                        longPressArmed = false
+                        dragStarted = false
+                        iconLongPressActive = false
+                        stackPagingActive = false
+                        stackViewRef?.pagingLocked = false
+                        animate().scaleX(1f).scaleY(1f).setDuration(80).start()
                     }
                 }
                 return intercepting || longPressArmed
@@ -5526,6 +5977,9 @@ class HomeActivity : AppCompatActivity() {
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_MOVE -> {
                         val dist = hypot((ev.rawX - downX).toDouble(), (ev.rawY - downY).toDouble()).toFloat()
+                        if (!longPressArmed && dist > touchSlop * 0.45f) {
+                            removeCallbacks(arm)
+                        }
                         // Finger moved after long-press → close menu and start relocating the stack
                         if (longPressArmed && !dragStarted && dist > touchSlop && draggingApp == null) {
                             dragStarted = true
@@ -7459,10 +7913,115 @@ class HomeActivity : AppCompatActivity() {
 
     private fun createClockWidgetView(item: HomeItem): View? {
         val density = resources.displayMetrics.density
-        val wrap = FrameLayout(this).apply {
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+        val longTimeout = ViewConfiguration.getLongPressTimeout().toLong()
+
+        val wrap = object : FrameLayout(this@HomeActivity) {
+            private var downX = 0f
+            private var downY = 0f
+            private var longPressArmed = false
+            private var dragStarted = false
+            private var pressGen = longPressGeneration
+            private val stillSlop = (touchSlop * 0.45f).coerceAtLeast(4f)
+            private val arm = Runnable {
+                if (pressGen != longPressGeneration) return@Runnable
+                if (resizingWidgetId != null) return@Runnable
+                if (draggingApp != null || isDrawerOpen || drawerGestureActive || pageSwipeActive) return@Runnable
+                if (suppressIconInteractions) return@Runnable
+                if (currentPopup != null || stackMenuView != null) return@Runnable
+                if (dragStarted) return@Runnable
+                longPressArmed = true
+                iconLongPressActive = true
+                try { performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS) } catch (_: Exception) {}
+                animate().scaleX(1.04f).scaleY(1.04f).setDuration(100).start()
+                showClockOptionsMenu(item, this)
+            }
+
+            override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = ev.rawX; downY = ev.rawY
+                        longPressArmed = false; dragStarted = false
+                        pressGen = longPressGeneration
+                        removeCallbacks(arm)
+                        if (resizingWidgetId == null && !isDrawerOpen && !pageSwipeActive && !drawerGestureActive) {
+                            postDelayed(arm, longTimeout)
+                        }
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dist = hypot((ev.rawX - downX).toDouble(), (ev.rawY - downY).toDouble()).toFloat()
+                        if (dist > stillSlop) {
+                            if (!longPressArmed) {
+                                removeCallbacks(arm)
+                            } else if (!dragStarted && draggingApp == null) {
+                                dragStarted = true
+                                parent?.requestDisallowInterceptTouchEvent(true)
+                                startWidgetDrag(item, this, ev)
+                                return true
+                            }
+                        }
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        removeCallbacks(arm)
+                        if (longPressArmed && !dragStarted) {
+                            // Menu already shown on arm
+                            return true
+                        }
+                        longPressArmed = false
+                        animate().scaleX(1f).scaleY(1f).setDuration(80).start()
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        removeCallbacks(arm)
+                        longPressArmed = false
+                        dragStarted = false
+                        iconLongPressActive = false
+                        animate().scaleX(1f).scaleY(1f).setDuration(80).start()
+                    }
+                }
+                return super.onInterceptTouchEvent(ev)
+            }
+
+            override fun onTouchEvent(ev: MotionEvent): Boolean {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_MOVE -> {
+                        val dist = hypot((ev.rawX - downX).toDouble(), (ev.rawY - downY).toDouble()).toFloat()
+                        if (!longPressArmed && dist > stillSlop) {
+                            removeCallbacks(arm)
+                        }
+                        if (longPressArmed && !dragStarted && draggingApp == null && dist > touchSlop) {
+                            dragStarted = true
+                            dismissCurrentPopup()
+                            parent?.requestDisallowInterceptTouchEvent(true)
+                            startWidgetDrag(item, this, ev)
+                        }
+                        if (draggingHomeItem?.id == item.id) return true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        removeCallbacks(arm)
+                        if (draggingHomeItem?.id == item.id) return true
+                        if (longPressArmed && !dragStarted) {
+                            return true
+                        }
+                        longPressArmed = false
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        removeCallbacks(arm)
+                        longPressArmed = false
+                        dragStarted = false
+                        iconLongPressActive = false
+                    }
+                }
+                return true
+            }
+        }.apply {
             tag = item.id
             setBackgroundColor(0x00000000)
+            isClickable = true
+            isFocusable = true
+            clipChildren = false
+            clipToPadding = false
         }
+
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = android.view.Gravity.CENTER
@@ -7470,46 +8029,86 @@ class HomeActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
+            // Use full cell — no extra padding so text can reach edges
+            setPadding(0, 0, 0, 0)
+        }
+        val futuristic = try {
+            android.graphics.Typeface.create("sans-serif-condensed", android.graphics.Typeface.BOLD)
+        } catch (_: Exception) {
+            android.graphics.Typeface.DEFAULT_BOLD
         }
         val timeView = android.widget.TextClock(this).apply {
-            format12Hour = "h:mm"
+            format12Hour = "HH:mm"
             format24Hour = "HH:mm"
-            textSize = 56f
             setTextColor(0xFFE8F7FF.toInt())
-            typeface = android.graphics.Typeface.create("sans-serif-light", android.graphics.Typeface.NORMAL)
+            typeface = futuristic
+            letterSpacing = 0.08f
             gravity = android.view.Gravity.CENTER
-            setShadowLayer(18f * density, 0f, 0f, 0xAA00E5FF.toInt())
+            setShadowLayer(22f * density, 0f, 0f, 0xCC00E5FF.toInt())
             maxLines = 1
+            includeFontPadding = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0, 0.72f
+            )
         }
         val dateView = android.widget.TextClock(this).apply {
-            format12Hour = "EEE, d MMM"
-            format24Hour = "EEE, d MMM"
-            textSize = 14f
-            setTextColor(0xCCB8E0FF.toInt())
+            format12Hour = "EEE d MMM"
+            format24Hour = "EEE d MMM"
+            setTextColor(0xDDB8E0FF.toInt())
+            typeface = try {
+                android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+            } catch (_: Exception) { android.graphics.Typeface.DEFAULT }
+            letterSpacing = 0.12f
             gravity = android.view.Gravity.CENTER
-            setShadowLayer(8f * density, 0f, 0f, 0x8800B8FF.toInt())
-            setPadding(0, (4 * density).toInt(), 0, 0)
+            setShadowLayer(10f * density, 0f, 0f, 0x9900B8FF.toInt())
+            includeFontPadding = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0, 0.20f
+            )
         }
         val accent = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams((48 * density).toInt(), (2 * density).toInt()).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (2.5f * density).toInt()
+            ).apply {
                 gravity = android.view.Gravity.CENTER_HORIZONTAL
-                topMargin = (6 * density).toInt()
+                topMargin = (2 * density).toInt()
+                marginStart = (24 * density).toInt()
+                marginEnd = (24 * density).toInt()
             }
             background = android.graphics.drawable.GradientDrawable(
                 android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,
                 intArrayOf(0x0000E5FF, 0xFF00E5FF.toInt(), 0xFFB000FF.toInt(), 0x0000E5FF)
-            ).apply { cornerRadius = density }
+            ).apply { cornerRadius = density * 2 }
         }
         column.addView(timeView)
         column.addView(dateView)
         column.addView(accent)
         wrap.addView(column)
-        wrap.setOnLongClickListener {
-            showWidgetOptions(item, wrap)
-            true
+        // Auto-size text to fill the widget bounds (edge to edge)
+        fun resizeTexts() {
+            val h = wrap.height.coerceAtLeast(1)
+            val w = wrap.width.coerceAtLeast(1)
+            // Time fills ~55-65% of height
+            val timeSp = (h / density * 0.48f).coerceIn(22f, 96f)
+            timeView.textSize = timeSp
+            dateView.textSize = (h / density * 0.11f).coerceIn(9f, 22f)
+            // Slight horizontal squeeze if needed
+            timeView.scaleX = 1f
+            if (timeView.paint != null && timeView.text != null) {
+                val tw = timeView.paint.measureText(timeView.text.toString())
+                if (tw > 0 && tw > w * 0.95f) {
+                    timeView.scaleX = ((w * 0.95f) / tw).coerceIn(0.7f, 1f)
+                }
+            }
         }
+        wrap.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> resizeTexts() }
+        wrap.post { resizeTexts() }
         return wrap
     }
+
 
     private fun createGifWidgetView(item: HomeItem): View? {
         val density = resources.displayMetrics.density
@@ -7572,7 +8171,8 @@ class HomeActivity : AppCompatActivity() {
                         val adx = kotlin.math.abs(dx)
                         val ady = kotlin.math.abs(dy)
                         val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
-                        if (!longPressArmed && dist > touchSlop) removeCallbacks(arm)
+                        // Any movement cancels pending long-press (swipe vs long-press)
+                        if (!longPressArmed && dist > touchSlop * 0.45f) removeCallbacks(arm)
                         if (needsSwipe && !swipeClaimed && dist > touchSlop * 0.7f) {
                             swipeClaimed = true
                             removeCallbacks(arm)
@@ -7582,9 +8182,16 @@ class HomeActivity : AppCompatActivity() {
                         }
                         if (longPressArmed) return true
                     }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    MotionEvent.ACTION_UP -> {
                         removeCallbacks(arm)
                         if (!longPressArmed) iconLongPressActive = false
+                        parent?.requestDisallowInterceptTouchEvent(false)
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        removeCallbacks(arm)
+                        longPressArmed = false
+                        swipeClaimed = false
+                        iconLongPressActive = false
                         parent?.requestDisallowInterceptTouchEvent(false)
                     }
                 }
@@ -7850,7 +8457,7 @@ class HomeActivity : AppCompatActivity() {
         if (android.os.SystemClock.elapsedRealtime() < globalTriggerGraceUntil) return
         if (lifecycle.currentState != androidx.lifecycle.Lifecycle.State.RESUMED) return
         // Fire IMG/GIF recipes with Trigger Global bool matching name/value.
-        val targets = homeItems.filter { it.isGifWidget && it.reactionsJson.isNotBlank() }
+        val targets = homeItems.filter { (it.isGifWidget || it.isClockWidget) && it.reactionsJson.isNotBlank() }
         if (targets.isEmpty()) return
         for (item in targets) {
             val recipes = ReactionJson.decodeList(item.reactionsJson)
@@ -8008,6 +8615,89 @@ class HomeActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun showClockOptionsMenu(item: HomeItem, anchor: View) {
+        dismissCurrentPopup()
+        iconLongPressActive = true
+        suppressEmptyLongPress = true
+        val density = resources.displayMetrics.density
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((16 * density).toInt(), (10 * density).toInt(), (16 * density).toInt(), (10 * density).toInt())
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 12f * density
+                setColor(0xEE1A1A1A.toInt())
+            }
+            elevation = 24f * density
+        }
+        fun addRow(label: String, action: () -> Unit) {
+            panel.addView(TextView(this).apply {
+                text = label
+                textSize = 15f
+                setTextColor(0xFFFFFFFF.toInt())
+                setPadding((8 * density).toInt(), (14 * density).toInt(), (8 * density).toInt(), (14 * density).toInt())
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    dismissCurrentPopup()
+                    iconLongPressActive = false
+                    action()
+                }
+            })
+        }
+        addRow("Redimensionar") { postShowWidgetResize(item) }
+        addRow("Modo de ubicación") { showPlacementModeDialog(item) }
+        addRow("Reacciones") { openReactionEditor(item) }
+        addRow("Traer al Frente") {
+            item.zOrder = (homeItems.maxOfOrNull { it.zOrder } ?: 0) + 1
+            try { saveAllItems() } catch (_: Exception) {}
+            desktopNeedsFullRender = true
+            renderDesktop()
+        }
+        addRow("Mover al Fondo") {
+            item.zOrder = (homeItems.minOfOrNull { it.zOrder } ?: 0) - 1
+            try { saveAllItems() } catch (_: Exception) {}
+            desktopNeedsFullRender = true
+            renderDesktop()
+        }
+        addRow("Icons Layer") {
+            showIconsLayerDialog(item)
+        }
+        addRow("Quitar") {
+            homeItems.removeAll { it.id == item.id }
+            try { saveAllItems() } catch (_: Exception) {}
+            desktopNeedsFullRender = true
+            renderDesktop()
+        }
+        val overlay = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(0x00000000)
+            isClickable = true
+            setOnClickListener {
+                dismissCurrentPopup()
+                iconLongPressActive = false
+            }
+            elevation = 80f * density
+        }
+        val loc = IntArray(2)
+        anchor.getLocationOnScreen(loc)
+        val rootLoc = IntArray(2)
+        binding.homeRoot.getLocationOnScreen(rootLoc)
+        val lp = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        )
+        lp.leftMargin = (loc[0] - rootLoc[0]).coerceAtLeast(8)
+        lp.topMargin = (loc[1] - rootLoc[1] + anchor.height + (4 * density).toInt()).coerceAtLeast(8)
+        overlay.addView(panel, lp)
+        binding.homeRoot.addView(overlay)
+        stackMenuView = overlay
+        // Allow drag-to-move while menu is open (same as stack/gif)
+        iconLongPressActive = true
+    }
+
     private fun showGifOptionsMenu(item: HomeItem, anchor: View) {
         dismissStackMenu()
         val density = resources.displayMetrics.density
@@ -8124,6 +8814,10 @@ class HomeActivity : AppCompatActivity() {
         }
         if (item.isGifWidget) {
             showGifOptionsMenu(item, anchor)
+            return
+        }
+        if (item.isClockWidget) {
+            showClockOptionsMenu(item, anchor)
             return
         }
         val popup = PopupMenu(this, anchor, Gravity.END)
@@ -9096,7 +9790,24 @@ class HomeActivity : AppCompatActivity() {
     private fun applyDrawerButtonVisibility() {
         // Nova-style: the bottom-bar drawer button is retired.
         // Opening is via swipe-up and/or placeable drawer shortcut icons.
+        // Keep GONE with zero size so the dock never jumps when the drawer opens.
         binding.btnOpenDrawer.visibility = View.GONE
+        try {
+            val lp = binding.btnOpenDrawer.layoutParams
+            if (lp != null && (lp.height != 0 || (lp is android.view.ViewGroup.MarginLayoutParams && lp.topMargin != 0))) {
+                lp.height = 0
+                if (lp is android.view.ViewGroup.MarginLayoutParams) {
+                    lp.topMargin = 0
+                    lp.bottomMargin = 0
+                }
+                binding.btnOpenDrawer.layoutParams = lp
+            }
+        } catch (_: Exception) {}
+        // Prevent residual translation from older drawer-button layout experiments
+        try {
+            binding.dockArea.translationY = 0f
+            binding.bottomBar.translationY = 0f
+        } catch (_: Exception) {}
     }
 
     /** True when at least one drawer shortcut is on the desktop or dock. */
@@ -10819,6 +11530,11 @@ class HomeActivity : AppCompatActivity() {
                     if (draggingHomeItem?.id == item.id) {
                         // endDrag via dispatch
                     } else if (event.actionMasked == MotionEvent.ACTION_UP &&
+                        longPressArmed && !dragStarted && !moved
+                    ) {
+                        resetElevation(view)
+                        showDesktopFolderMenu(item, view)
+                    } else if (event.actionMasked == MotionEvent.ACTION_UP &&
                         !moved && !longPressArmed && !isOverviewMode
                     ) {
                         runIconClickAnim(view) { openFolder(item) }
@@ -10831,6 +11547,114 @@ class HomeActivity : AppCompatActivity() {
             }
         }
         return root
+    }
+
+    private fun showDesktopFolderMenu(item: HomeItem, anchor: View) {
+        val live = homeItems.find { it.id == item.id } ?: item
+        val opts = arrayOf(
+            "Editar nombre",
+            "Seleccionar apps",
+            "Desagrupar al escritorio",
+            "Eliminar carpeta"
+        )
+        AlertDialog.Builder(this)
+            .setTitle(live.folderName.ifBlank { "Carpeta" })
+            .setItems(opts) { d, which ->
+                when (which) {
+                    0 -> renameDesktopFolder(live)
+                    1 -> editDesktopFolderMembers(live)
+                    2 -> ungroupFolderToDesktop(live)
+                    3 -> {
+                        homeItems.removeAll { it.id == live.id }
+                        try { saveAllItems() } catch (_: Exception) {}
+                        desktopNeedsFullRender = true
+                        renderDesktop()
+                    }
+                }
+                d.dismiss()
+            }
+            .setOnDismissListener { releaseIconInteractionBlock(80) }
+            .show()
+    }
+
+    private fun renameDesktopFolder(item: HomeItem) {
+        val input = android.widget.EditText(this).apply {
+            setText(item.folderName)
+            setSelection(text.length)
+            setSingleLine()
+            setPadding(48, 32, 48, 32)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Editar nombre")
+            .setView(input)
+            .setPositiveButton("Guardar") { d, _ ->
+                item.folderName = input.text.toString().ifBlank { item.folderName }
+                try { saveAllItems() } catch (_: Exception) {}
+                desktopNeedsFullRender = true
+                renderDesktop()
+                d.dismiss()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun editDesktopFolderMembers(item: HomeItem) {
+        // Reuse existing folder member editor if present; fallback to openFolder
+        try {
+            // Prefer dedicated editor used elsewhere
+            val method = this::class.java.methods.find { it.name.contains("editFolder", ignoreCase = true) }
+            if (method != null) {
+                method.invoke(this, item)
+                return
+            }
+        } catch (_: Exception) {}
+        openFolder(item)
+    }
+
+    /** Spread folder members onto free desktop cells; create pages if needed. */
+    private fun ungroupFolderToDesktop(folder: HomeItem) {
+        val members = folder.folderMembers.toList()
+        homeItems.removeAll { it.id == folder.id }
+        if (members.isEmpty()) {
+            try { saveAllItems() } catch (_: Exception) {}
+            desktopNeedsFullRender = true
+            renderDesktop()
+            return
+        }
+        var page = folder.screen.coerceAtLeast(0)
+        if (prefs.pageCount < page + 1) prefs.pageCount = page + 1
+        val savedPage = currentPage
+        for (m in members) {
+            var placed = false
+            var guard = 0
+            while (!placed && guard < 24) {
+                guard++
+                currentPage = page
+                val free = findFreeCellForSpan(1, 1)
+                if (free != null) {
+                    homeItems.add(
+                        HomeItem(
+                            id = java.util.UUID.randomUUID().toString(),
+                            packageName = m.packageName,
+                            activityName = m.activityName,
+                            label = m.label,
+                            screen = page,
+                            cellX = free.x,
+                            cellY = free.y
+                        )
+                    )
+                    placed = true
+                } else {
+                    page++
+                    if (prefs.pageCount < page + 1) prefs.pageCount = page + 1
+                }
+            }
+        }
+        currentPage = savedPage.coerceIn(0, (prefs.pageCount - 1).coerceAtLeast(0))
+        try { saveAllItems() } catch (_: Exception) {}
+        desktopNeedsFullRender = true
+        renderDesktop()
+        Toast.makeText(this, "Carpeta desagrupada", Toast.LENGTH_SHORT).show()
     }
 
     // Folder UI is an overlay on homeRoot (NOT a Dialog) so drag gestures are not cancelled.
@@ -11609,7 +12433,7 @@ class HomeActivity : AppCompatActivity() {
         var armed = false
         var dragging = false
         val arm = Runnable {
-            if (draggingApp != null) return@Runnable
+            if (draggingApp != null || pageSwipeActive || drawerGestureActive) return@Runnable
             armed = true
             iconLongPressActive = true
             try {
@@ -11635,11 +12459,11 @@ class HomeActivity : AppCompatActivity() {
                     val dx = ev.rawX - downX
                     val dy = ev.rawY - downY
                     val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
-                    if (!armed && dist > touchSlop) {
+                    val stillSlop = (touchSlop * 0.45f).coerceAtLeast(4f)
+                    if (!armed && dist > stillSlop) {
                         v.removeCallbacks(arm)
                         // Horizontal → let folder pager intercept for page change
                         if (abs(dx) > abs(dy) * 1.15f) {
-                            // Do NOT disallow parent intercept
                             return@setOnTouchListener false
                         }
                     }
@@ -11688,7 +12512,7 @@ class HomeActivity : AppCompatActivity() {
     /**
      * Folder → desktop drag using the SAME pipeline as desktop icons
      * (draggingApp + dragShadow + dispatchTouchEvent MOVE/UP).
-     * Folder overlay is only hidden, not destroyed, until drop completes.
+     * Folder overlay is torn down immediately so it cannot swallow touches after drop.
      */
     private fun startFolderDesktopDrag(
         app: AppInfo,
@@ -11714,35 +12538,84 @@ class HomeActivity : AppCompatActivity() {
             } catch (_: Exception) {}
         }
 
-        // Close folder overlay (and drawer if this is a group) so the desktop is free
-        closeFolderOverlay()
+        // Tear down folder overlay NOW (no fade race). A lingering overlay with
+        // folderOverlay != null routes all touches away from desktop icons/dock.
+        forceCloseFolderOverlay()
+
         if (isDrawerGroup || isDrawerOpen) {
-            // Instant close so drag continues smoothly on the home surface
+            // Instant close — must also clear suppressIconInteractions. The normal
+            // closeDrawerAnimated path does this via forceUnlockDesktopTouches(); this
+            // shortcut used to leave the flag true and the whole desktop went dead.
             isDrawerOpen = false
             drawerGestureActive = false
             binding.drawerPanel.animate().cancel()
             binding.drawerPanel.visibility = View.GONE
+            binding.drawerPanel.isClickable = false
+            binding.drawerPanel.isFocusable = false
             binding.drawerPanel.translationY = drawerHeight()
             binding.drawerPanel.alpha = 0f
+            applyDrawerOpenVisual(drawerHeight())
             applyDrawerButtonVisibility()
+            // Unlock desktop under the active drag (drag flags re-asserted below)
+            suppressIconInteractions = false
+            suppressEmptyLongPress = true // keep while drag is live
+            longPressGeneration++
         }
 
         calculateMetrics()
 
         draggingApp = app
         draggingHomeItem = null
+        dragOriginSpanX = 1
+        dragOriginSpanY = 1
+        dragStartRawX = rawX
+        dragStartRawY = rawY
         suppressEmptyLongPress = true
         folderDragInProgress = true
         iconLongPressActive = true
 
         val shadow = createDragShadow(app)
         dragShadow = shadow
+        val shadowSize = (shadow.layoutParams?.width ?: desktopIconPx).toFloat().coerceAtLeast(1f)
+        dragGrabOffsetX = shadowSize / 2f
+        dragGrabOffsetY = shadowSize / 2f
         shadow.scaleX = 1.14f
         shadow.scaleY = 1.14f
         (binding.homeRoot as ViewGroup).addView(shadow)
         moveDragShadow(rawX, rawY)
         ensureDropOverlay()
         updateDropHighlight(rawX, rawY)
+    }
+
+    /** Instantly remove folder overlay without fade (safe during drag start). */
+    private fun forceCloseFolderOverlay() {
+        try {
+            folderOverlay?.animate()?.cancel()
+            folderOverlay?.let { ov ->
+                if (ov is ViewGroup) {
+                    for (i in 0 until ov.childCount) {
+                        try { ov.getChildAt(i).animate().cancel() } catch (_: Exception) {}
+                    }
+                }
+                (ov.parent as? ViewGroup)?.removeView(ov)
+            }
+        } catch (_: Exception) {}
+        folderOverlay = null
+        openFolderItem = null
+        folderPageIndex = 0
+        folderDragInProgress = false
+        folderDragCatcher = null
+        // Sweep any orphaned overlays that lost their reference
+        try {
+            val hr = binding.homeRoot as ViewGroup
+            for (i in hr.childCount - 1 downTo 0) {
+                val c = hr.getChildAt(i)
+                if (c.tag == "folder_overlay") {
+                    try { c.animate().cancel() } catch (_: Exception) {}
+                    hr.removeViewAt(i)
+                }
+            }
+        } catch (_: Exception) {}
     }
 
     private fun showFolderAppOptions(app: AppInfo, folder: HomeItem, anchor: View) {
@@ -12181,6 +13054,22 @@ class HomeActivity : AppCompatActivity() {
     }
 
     override fun onResume() {
+        // Package install/uninstall may have marked the app list dirty
+        try {
+            if (appRepo.consumeNeedsRefresh()) {
+                lifecycleScope.launch {
+                    try {
+                        val apps = withContext(Dispatchers.IO) { appRepo.loadApps(force = true) }
+                        allApps = apps
+                        rebuildAppIndex()
+                        if (::drawerAdapter.isInitialized) submitDrawerApps(apps)
+                        desktopNeedsFullRender = true
+                        renderDesktop()
+                        renderDock()
+                    } catch (_: Exception) {}
+                }
+            }
+        } catch (_: Exception) {}
         // Detect warm UI early — skip disk I/O on pure soft resume (back from another app)
         val softWarmEarly = try {
             ::binding.isInitialized &&

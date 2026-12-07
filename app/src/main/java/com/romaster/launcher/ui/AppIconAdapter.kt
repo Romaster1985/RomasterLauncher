@@ -27,6 +27,8 @@ class AppIconAdapter(
     private val onCancelElevate: ((View) -> Unit)? = null,
     private val onHideApp: ((AppInfo) -> Unit)? = null,
     private val onGroupClick: ((String, View) -> Unit)? = null,
+    private val onGroupLongPress: ((String, View) -> Unit)? = null,
+    private val onStartGroupDrag: ((String, View, MotionEvent) -> Unit)? = null,
     iconSizePx: Int = 0,
     private val columns: Int = 4
 ) : ListAdapter<AppIconAdapter.Row, RecyclerView.ViewHolder>(DiffCallback()) {
@@ -157,7 +159,9 @@ class AppIconAdapter(
         private var dragStarted = false
         private var canceledByScroll = false
         private var appRef: AppInfo? = null
+        private var pressGen = 0
         private val longPressRunnable = Runnable {
+            if (pressGen != longPressGeneration()) return@Runnable
             val app = try {
                 val pos = bindingAdapterPosition
                 if (pos != RecyclerView.NO_POSITION) (getItem(pos) as? Row.App)?.app else null
@@ -209,9 +213,85 @@ class AppIconAdapter(
             iconImage.setImageDrawable(group.icon)
             iconLabel.text = group.name
             applyIconSize()
-            itemView.setOnClickListener { onGroupClick?.invoke(group.id, itemView) }
-            itemView.setOnTouchListener(null)
+            itemView.setOnClickListener(null)
+            itemView.setOnLongClickListener(null)
             itemView.isClickable = true
+            itemView.isLongClickable = false
+            // Long-press (finger still) → contextual menu.
+            // Move after armed → drag to desktop. Any pre-arm movement cancels.
+            val stillSlop = (touchSlop * 0.45f).coerceAtLeast(4f)
+            var gDownX = 0f
+            var gDownY = 0f
+            var gMoved = false
+            var gArmed = false
+            var gDragStarted = false
+            var gGen = longPressGeneration()
+            val gArm = Runnable {
+                if (gGen != longPressGeneration()) return@Runnable
+                if (gMoved) return@Runnable
+                gArmed = true
+                itemView.animate().scaleX(1.14f).scaleY(1.14f).translationZ(20f)
+                    .setDuration(140).setInterpolator(OvershootInterpolator(1.6f)).start()
+                itemView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                itemView.parent?.requestDisallowInterceptTouchEvent(true)
+                onGroupLongPress?.invoke(group.id, itemView)
+            }
+            itemView.setOnTouchListener { v, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        gDownX = event.x
+                        gDownY = event.y
+                        gMoved = false
+                        gArmed = false
+                        gDragStarted = false
+                        gGen = longPressGeneration()
+                        handler.removeCallbacks(gArm)
+                        handler.postDelayed(gArm, longPressTimeout)
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dist = hypot((event.x - gDownX).toDouble(), (event.y - gDownY).toDouble()).toFloat()
+                        if (!gArmed && dist > stillSlop) {
+                            gMoved = true
+                            handler.removeCallbacks(gArm)
+                            v.parent?.requestDisallowInterceptTouchEvent(false)
+                            return@setOnTouchListener false
+                        }
+                        if (gArmed && !gDragStarted && dist > touchSlop) {
+                            gDragStarted = true
+                            v.parent?.requestDisallowInterceptTouchEvent(true)
+                            onStartGroupDrag?.invoke(group.id, v, event)
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        handler.removeCallbacks(gArm)
+                        v.parent?.requestDisallowInterceptTouchEvent(false)
+                        when {
+                            gDragStarted -> { /* drag ends via host */ }
+                            gArmed -> {
+                                // Menu already shown; keep slight elevate until host dismisses
+                            }
+                            !gMoved -> {
+                                // Tap → open group (host runs icon click anim; do NOT resetVisual here)
+                                onGroupClick?.invoke(group.id, itemView)
+                            }
+                            else -> resetVisual()
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        handler.removeCallbacks(gArm)
+                        gArmed = false
+                        gDragStarted = false
+                        gMoved = true
+                        resetVisual()
+                        onCancelElevate?.invoke(v)
+                        true
+                    }
+                    else -> false
+                }
+            }
         }
 
         fun bind(app: AppInfo) {
@@ -238,14 +318,24 @@ class AppIconAdapter(
                         longPressArmed = false
                         dragStarted = false
                         canceledByScroll = false
+                        // CRITICAL: refresh generation on every DOWN. cancelAllPendingLongPresses()
+                        // bumps pendingCancelGeneration after the first drawer drag; if pressGen
+                        // stays at 0 the longPressRunnable is permanently ignored and drag dies.
+                        pressGen = longPressGeneration()
                         // Let RecyclerView handle nested scroll; claim only after long-press
                         v.parent?.requestDisallowInterceptTouchEvent(false)
+                        handler.removeCallbacks(longPressRunnable)
                         handler.postDelayed(longPressRunnable, longPressTimeout)
                         true
                     }
                     MotionEvent.ACTION_MOVE -> {
                         val dist = hypot((event.x - downX).toDouble(), (event.y - downY).toDouble()).toFloat()
-                        // Slightly higher threshold so micro-jitter at list bottom doesn't kill taps
+                        // Cancel long-press timer on any small movement (swipe ≠ long-press)
+                        val stillSlop = (touchSlop * 0.45f).coerceAtLeast(4f)
+                        if (!longPressArmed && dist > stillSlop) {
+                            handler.removeCallbacks(longPressRunnable)
+                        }
+                        // Higher threshold to hand off to RecyclerView scroll
                         val scrollSlop = touchSlop * 1.35f
                         if (!longPressArmed && dist > scrollSlop) {
                             canceledByScroll = true
@@ -253,7 +343,14 @@ class AppIconAdapter(
                             v.parent?.requestDisallowInterceptTouchEvent(false)
                             return@setOnTouchListener false
                         }
-                        if (longPressArmed && !dragStarted && dist > touchSlop) {
+                        if (longPressArmed && !dragStarted && !canceledByScroll && dist > touchSlop) {
+                            // Prefer not to drag when movement is mostly vertical (drawer close)
+                            val dy = event.y - downY
+                            val dx = event.x - downX
+                            if (kotlin.math.abs(dy) > kotlin.math.abs(dx) * 1.2f) {
+                                handler.removeCallbacks(longPressRunnable)
+                                return@setOnTouchListener false
+                            }
                             dragStarted = true
                             v.parent?.requestDisallowInterceptTouchEvent(true)
                             val dragApp = try {
@@ -299,6 +396,15 @@ class AppIconAdapter(
             }
         }
     }
+
+    private var pendingCancelGeneration = 0
+
+    /** Abort every pending long-press timer so drawer-close swipes never arm menus/drags. */
+    fun cancelAllPendingLongPresses() {
+        pendingCancelGeneration++
+    }
+
+    fun longPressGeneration(): Int = pendingCancelGeneration
 
     private class DiffCallback : DiffUtil.ItemCallback<Row>() {
         override fun areItemsTheSame(old: Row, new: Row): Boolean = when {

@@ -186,6 +186,7 @@ class BackupManager(
                 put("id", g.id)
                 put("name", g.name)
                 put("enabled", g.enabled)
+                put("smartCategory", g.smartCategory ?: "")
                 val members = JSONArray()
                 for (m in g.members) {
                     members.put(JSONObject().apply {
@@ -491,12 +492,46 @@ class BackupManager(
                         id = o.optString("id", java.util.UUID.randomUUID().toString()),
                         name = o.optString("name", "Grupo"),
                         members = members,
-                        enabled = o.optBoolean("enabled", true)
+                        enabled = o.optBoolean("enabled", true),
+                        smartCategory = o.optString("smartCategory", "").ifBlank { null }
                     )
                 )
             }
             drawerGroupStore.save(groups)
         }
         prefs.pendingHomeReload = true
+        // Apply restored wallpaper so first paint matches the backup
+        try {
+            applyRestoredWallpaper()
+        } catch (_: Exception) {}
+    }
+
+    private fun applyRestoredWallpaper() {
+        val asset = prefs.liveWallpaperAsset
+        if (asset.isNotBlank()) {
+            val entry = BuiltInWallpapers.list(context).find { it.assetPath == asset }
+                ?: BuiltInWallpapers.defaultEntry(context)
+            if (entry != null) {
+                BuiltInWallpapers.applyAsWallpaper(context, entry)
+                return
+            }
+        }
+        val path = prefs.recentWallpaperPaths.firstOrNull()
+        if (!path.isNullOrBlank()) {
+            val f = java.io.File(path)
+            if (f.isFile) {
+                try {
+                    val bmp = android.graphics.BitmapFactory.decodeFile(f.absolutePath) ?: return
+                    val wm = android.app.WallpaperManager.getInstance(context)
+                    if (android.os.Build.VERSION.SDK_INT >= 24) {
+                        wm.setBitmap(bmp, null, true, android.app.WallpaperManager.FLAG_SYSTEM)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        wm.setBitmap(bmp)
+                    }
+                } catch (_: Exception) {}
+            }
+        }
     }
 }
+

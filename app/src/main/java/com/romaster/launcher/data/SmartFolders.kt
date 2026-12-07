@@ -1,8 +1,8 @@
 package com.romaster.launcher.data
 
 /**
- * Auto-categorization for drawer "Smart Folders" (Nova-style).
- * Categories are virtual groups built from installed apps; not persisted.
+ * Auto-categorization for drawer Smart Folders (Nova-style).
+ * Groups are persisted in [DrawerGroupStore] with [DrawerGroup.smartCategory].
  */
 object SmartFolders {
 
@@ -24,12 +24,10 @@ object SmartFolders {
         Category("communication", "Communication")
     )
 
-    /** Returns category id or null if uncategorized. */
     fun categoryFor(packageName: String, label: String): String? {
         val p = packageName.lowercase()
         val l = label.lowercase()
 
-        // Explicit package prefixes / known apps
         when {
             p.startsWith("com.whatsapp") || p.startsWith("org.telegram") ||
                 p.startsWith("com.facebook.orca") || p.startsWith("com.facebook.mlite") ||
@@ -43,80 +41,70 @@ object SmartFolders {
                 p.startsWith("com.spotify") || p.startsWith("com.amazon.avod") ||
                 p.startsWith("com.disney") || p.startsWith("com.hulu") ||
                 p.startsWith("com.plexapp") || p.startsWith("com.google.android.videos") ||
-                p.startsWith("com.google.android.apps.youtube") ||
-                p.contains("twitch") || p.contains("music") && !p.contains("files") -> return "entertainment"
+                p.startsWith("com.google.android.apps.youtube") -> return "entertainment"
 
-            p.contains("game") || p.startsWith("com.supercell") || p.startsWith("com.king.") ||
+            p.contains(".game") || p.startsWith("com.supercell") || p.startsWith("com.king.") ||
                 p.startsWith("com.mojang") || p.startsWith("com.roblox") ||
                 p.startsWith("com.ea.") || p.startsWith("com.activision") ||
                 p.startsWith("com.riotgames") || p.startsWith("com.miHoYo") ||
                 p.startsWith("com.mobile.legends") || p.contains("play.games") -> return "games"
 
             p.startsWith("com.mercadopago") || p.startsWith("com.mercadolibre") ||
-                p.contains("bank") || p.contains("wallet") || p.contains("pay") ||
+                p.contains("bank") || p.contains("wallet") ||
                 p.startsWith("com.paypal") || p.startsWith("com.visa") ||
                 p.startsWith("com.google.android.apps.wallet") ||
                 p.contains("binance") || p.contains("crypto") -> return "finance"
 
             p.startsWith("com.amazon.mShop") || p.startsWith("com.ebay") ||
                 p.startsWith("com.alibaba") || p.startsWith("com.wish") ||
-                p.startsWith("com.shopify") || p.contains("shop") ||
-                p.startsWith("com.nike") || p.startsWith("com.aliexpress") -> return "shopping"
+                p.startsWith("com.shopify") || p.startsWith("com.aliexpress") -> return "shopping"
 
             p.startsWith("com.google.android.apps.docs") || p.startsWith("com.microsoft.office") ||
                 p.startsWith("com.microsoft.teams") || p.startsWith("com.slack") ||
                 p.startsWith("com.notion") || p.startsWith("com.evernote") ||
                 p.startsWith("com.todoist") || p.startsWith("com.google.android.calendar") ||
-                p.startsWith("com.google.android.gm") || p.contains("office") ||
-                p.contains("mail") || p.contains("notes") -> return "productivity"
+                p.startsWith("com.google.android.gm") -> return "productivity"
 
             p.startsWith("com.google.android.apps.maps") || p.startsWith("com.waze") ||
                 p.startsWith("com.ubercab") || p.startsWith("com.airbnb") ||
-                p.contains("booking") || p.contains("tripadvisor") ||
-                p.contains("maps") || p.contains("travel") || p.contains("flight") -> return "travel"
+                p.contains("booking") || p.contains("tripadvisor") -> return "travel"
 
             p.startsWith("com.google.android.apps.photos") || p.startsWith("com.adobe.psmobile") ||
-                p.contains("camera") || p.contains("photo") || p.contains("gallery") ||
-                p.contains("lightroom") -> return "photography"
+                (p.contains("camera") && !p.contains("camera2.services")) ||
+                p.contains("gallery") || p.contains("lightroom") -> return "photography"
 
-            p.startsWith("com.google.android.dialer") || p.startsWith("com.android.phone") ||
+            p.startsWith("com.google.android.dialer") || p.startsWith("com.android.dialer") ||
                 p.startsWith("com.google.android.apps.messaging") ||
-                p.startsWith("com.android.mms") || p.contains("contact") ||
-                p.contains("dialer") || p.contains("message") -> return "communication"
+                p.startsWith("com.android.mms") || p.startsWith("com.android.contacts") ||
+                p.startsWith("com.google.android.contacts") -> return "communication"
 
             p.startsWith("com.android.settings") || p.contains("cleaner") ||
-                p.contains("file") || p.contains("manager") || p.contains("security") ||
-                p.contains("antivirus") || p.contains("vpn") || p.contains("tool") -> return "tools"
+                p.contains("filemanager") || p.contains("security") ||
+                p.contains("antivirus") || p.contains("vpn") -> return "tools"
         }
 
-        // Label fallbacks
         when {
-            listOf("whatsapp", "telegram", "instagram", "facebook", "tiktok", "discord", "reddit", "social")
+            listOf("whatsapp", "telegram", "instagram", "facebook", "tiktok", "discord", "reddit")
                 .any { l.contains(it) } -> return "social"
-            listOf("youtube", "netflix", "spotify", "music", "video", "tv", "movie", "cine")
+            listOf("youtube", "netflix", "spotify", "music", "movie", "cine")
                 .any { l.contains(it) } -> return "entertainment"
-            listOf("game", "juego", "play")
-                .any { l.contains(it) } && !l.contains("play store") -> return "games"
-            listOf("bank", "banco", "wallet", "pay", "finan", "bolsa")
+            listOf("game", "juego").any { l.contains(it) } -> return "games"
+            listOf("bank", "banco", "wallet", "billetera", "finan")
                 .any { l.contains(it) } -> return "finance"
-            listOf("shop", "tienda", "store", "market", "compra")
+            listOf("shop", "tienda", "market", "compra")
                 .any { l.contains(it) } && !l.contains("play store") -> return "shopping"
-            listOf("mail", "doc", "office", "nota", "calendar", "agenda", "drive")
+            listOf("mail", "gmail", "office", "calendar", "agenda", "drive", "docs")
                 .any { l.contains(it) } -> return "productivity"
             listOf("map", "uber", "taxi", "viaje", "flight", "hotel")
                 .any { l.contains(it) } -> return "travel"
-            listOf("photo", "foto", "camera", "cámara", "gallery")
+            listOf("photo", "foto", "cámara", "camara", "gallery", "galería")
                 .any { l.contains(it) } -> return "photography"
-            listOf("phone", "teléfono", "message", "mensaje", "sms", "call")
+            listOf("teléfono", "telefono", "mensaje", "sms", "contact", "llamar")
                 .any { l.contains(it) } -> return "communication"
         }
         return null
     }
 
-    /**
-     * Build folder-like groups from apps. Only categories with at least [minApps] members.
-     * Returns list of (category, members).
-     */
     fun buildGroups(apps: List<AppInfo>, minApps: Int = 2): List<Pair<Category, List<AppInfo>>> {
         val buckets = linkedMapOf<String, MutableList<AppInfo>>()
         categories.forEach { buckets[it.id] = mutableListOf() }
@@ -132,5 +120,70 @@ object SmartFolders {
                 cat to list.sortedBy { it.label.lowercase() }
             }
         }
+    }
+
+    /**
+     * Sync smart groups into the store:
+     * - Create missing smart groups for categories with ≥ minApps
+     * - Add newly installed matching apps into existing smart groups (even if renamed)
+     * - Do NOT remove user-removed apps from a smart group (user customization wins)
+     * - When [enabled] is false, remove all smart groups from the store
+     */
+    fun syncToStore(
+        store: DrawerGroupStore,
+        apps: List<AppInfo>,
+        enabled: Boolean,
+        minApps: Int = 2
+    ): MutableList<DrawerGroup> {
+        val groups = store.load()
+        if (!enabled) {
+            val filtered = groups.filter { !it.isSmart }.toMutableList()
+            store.save(filtered)
+            return filtered
+        }
+
+        val hiddenKeys = emptySet<String>() // caller already filtered hidden if desired
+        val byCat = categories.associateBy { it.id }
+        val existingSmart = groups.filter { it.isSmart }.associateBy { it.smartCategory!! }
+
+        // Apps currently placed in ANY group (smart or user)
+        val alreadyGrouped = groups.flatMap { g ->
+            g.members.map { "${it.packageName}/${it.activityName}" }
+        }.toMutableSet()
+
+        for (cat in categories) {
+            val matching = apps.filter {
+                categoryFor(it.packageName, it.label) == cat.id &&
+                    "${it.packageName}/${it.activityName}" !in hiddenKeys
+            }
+            val existing = existingSmart[cat.id]
+            if (existing != null) {
+                // Add only apps that match category and aren't in any group yet
+                for (app in matching) {
+                    val key = "${app.packageName}/${app.activityName}"
+                    if (key in alreadyGrouped) continue
+                    // Only auto-add if not already in this group
+                    if (existing.members.none { it.packageName == app.packageName && it.activityName == app.activityName }) {
+                        existing.members.add(FolderMember(app.packageName, app.activityName, app.label))
+                        alreadyGrouped += key
+                    }
+                }
+            } else if (matching.size >= minApps) {
+                val g = DrawerGroup(
+                    id = "smart:" + cat.id,
+                    name = cat.name,
+                    members = matching.map {
+                        FolderMember(it.packageName, it.activityName, it.label)
+                    }.toMutableList(),
+                    enabled = true,
+                    smartCategory = cat.id
+                )
+                groups.add(g)
+                matching.forEach { alreadyGrouped += "${it.packageName}/${it.activityName}" }
+            }
+        }
+
+        store.save(groups)
+        return groups
     }
 }

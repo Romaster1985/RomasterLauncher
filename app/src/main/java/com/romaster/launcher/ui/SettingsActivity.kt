@@ -240,7 +240,11 @@ class SettingsActivity : AppCompatActivity() {
             prefs.drawerAlphabetical = it; dirtyDrawer = true; rebuild()
         }
         checkRow("Smart Folders", prefs.smartFolders) {
-            prefs.smartFolders = it; dirtyDrawer = true; rebuild()
+            prefs.smartFolders = it
+            // When turning off, smart groups are removed on next drawer submit
+            dirtyDrawer = true
+            prefs.pendingDrawerReload = true
+            rebuild()
         }
 
         row("Grupos del cajón", "Carpetas y pestañas personalizadas del cajón") {

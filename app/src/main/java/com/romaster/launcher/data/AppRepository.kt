@@ -43,8 +43,17 @@ class AppRepository(private val context: Context) {
     private val packageReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             // Do NOT wipe _apps to empty — that causes gray icons on soft resume.
-            // Mark dirty; next loadApps(force=true) will replace the list atomically.
+            // Mark dirty and schedule a background reload so the drawer updates immediately.
             needsRefresh = true
+            // Fire-and-forget reload on a background thread
+            Thread {
+                try {
+                    // Blocking load on worker; publishes via _apps StateFlow
+                    kotlinx.coroutines.runBlocking {
+                        loadApps(force = true)
+                    }
+                } catch (_: Exception) {}
+            }.start()
         }
     }
 
@@ -62,6 +71,12 @@ class AppRepository(private val context: Context) {
             @Suppress("UnspecifiedRegisterReceiverFlag")
             context.registerReceiver(packageReceiver, filter)
         }
+    }
+
+    fun consumeNeedsRefresh(): Boolean {
+        val v = needsRefresh
+        needsRefresh = false
+        return v
     }
 
     fun forceRefresh() {

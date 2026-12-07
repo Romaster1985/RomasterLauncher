@@ -9,8 +9,15 @@ data class DrawerGroup(
     val id: String,
     var name: String,
     val members: MutableList<FolderMember> = mutableListOf(),
-    var enabled: Boolean = true
-)
+    var enabled: Boolean = true,
+    /**
+     * Non-null for Smart Folders: stable category id (e.g. "finance").
+     * Display [name] can be renamed by the user; categorization still uses this id.
+     */
+    var smartCategory: String? = null
+) {
+    val isSmart: Boolean get() = !smartCategory.isNullOrBlank()
+}
 
 class DrawerGroupStore(context: Context) {
     private val prefs = context.getSharedPreferences("romaster_drawer_groups", Context.MODE_PRIVATE)
@@ -34,12 +41,18 @@ class DrawerGroupStore(context: Context) {
                         )
                     )
                 }
+                val id = o.getString("id")
+                val smart = o.optString("smartCategory", "").ifBlank {
+                    // Migrate legacy virtual smart: ids if ever persisted
+                    if (id.startsWith("smart:")) id.removePrefix("smart:") else ""
+                }.ifBlank { null }
                 out.add(
                     DrawerGroup(
-                        id = o.getString("id"),
+                        id = id,
                         name = o.optString("name", "Grupo"),
                         members = members,
-                        enabled = o.optBoolean("enabled", true)
+                        enabled = o.optBoolean("enabled", true),
+                        smartCategory = smart
                     )
                 )
             }
@@ -56,6 +69,7 @@ class DrawerGroupStore(context: Context) {
                 put("id", g.id)
                 put("name", g.name)
                 put("enabled", g.enabled)
+                put("smartCategory", g.smartCategory ?: "")
                 put("members", JSONArray().apply {
                     for (m in g.members) {
                         put(JSONObject().apply {

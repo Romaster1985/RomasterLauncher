@@ -160,15 +160,6 @@ class WidgetPickerSheet(
                         romRow.addView(gif)
                     }
                 }
-                if (onPickClock != null || onLongPressDragClock != null) {
-                    if (q.isEmpty() || q.contains("reloj") || q.contains("clock") || q.contains("hora") || q.contains("romaster")) {
-                        val clock = makeClockEntry(density)
-                        clock.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                            marginStart = (6 * density).toInt()
-                        }
-                        romRow.addView(clock)
-                    }
-                }
                 if (onPickDrawer != null || onLongPressDragDrawer != null) {
                     if (q.isEmpty() || q.contains("caj") || q.contains("drawer") || q.contains("apps") || q.contains("romaster")) {
                         val drawer = makeDrawerEntry(density)
@@ -179,6 +170,19 @@ class WidgetPickerSheet(
                     }
                 }
                 romBody.addView(romRow)
+                // Clock on its own full-width row so the 5×2 preview reads as a real widget
+                if (onPickClock != null || onLongPressDragClock != null) {
+                    if (q.isEmpty() || q.contains("reloj") || q.contains("clock") || q.contains("hora") || q.contains("romaster")) {
+                        val clock = makeClockEntry(density)
+                        clock.layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            topMargin = (10 * density).toInt()
+                        }
+                        romBody.addView(clock)
+                    }
+                }
                 romHeader.setOnClickListener {
                     romExpanded = !romExpanded
                     romBody.visibility = if (romExpanded) View.VISIBLE else View.GONE
@@ -405,59 +409,76 @@ class WidgetPickerSheet(
 
     
     private fun makeClockEntry(density: Float): View {
+        // Full-width card approximating a 5×2 desktop footprint
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding((8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt())
+            setPadding((10 * density).toInt(), (10 * density).toInt(), (10 * density).toInt(), (10 * density).toInt())
             background = android.graphics.drawable.GradientDrawable().apply {
-                cornerRadius = 14f * density
-                setColor(0xFF0D1B2A.toInt())
+                cornerRadius = 16f * density
+                setColor(0xFF0A1628.toInt())
+                setStroke((1 * density).toInt(), 0x3340C4FF)
             }
         }
-        val preview = FrameLayout(context).apply {
+        // Preview height ≈ 2 cells; width fills the row (≈5 cells)
+        val previewH = when {
+            cellHeightPx > 0 -> (cellHeightPx * 2 * 0.85f).toInt().coerceIn((72 * density).toInt(), (140 * density).toInt())
+            else -> (100 * density).toInt()
+        }
+        val preview = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                (96 * density).toInt()
+                previewH
             )
             background = android.graphics.drawable.GradientDrawable().apply {
-                cornerRadius = 12f * density
-                setColor(0xFF102A43.toInt())
+                cornerRadius = 14f * density
+                orientation = android.graphics.drawable.GradientDrawable.Orientation.TL_BR
+                setColors(intArrayOf(0xFF0B1C2E.toInt(), 0xFF12324A.toInt()))
             }
             addView(TextView(context).apply {
-                text = "03:29"
-                textSize = 28f
+                text = android.text.format.DateFormat.format("HH:mm", java.util.Date())
+                textSize = 42f
+                setTypeface(android.graphics.Typeface.create("sans-serif-thin", android.graphics.Typeface.NORMAL))
                 setTextColor(0xFFE8F7FF.toInt())
                 gravity = Gravity.CENTER
-                setShadowLayer(12f, 0f, 0f, 0xAA00E5FF.toInt())
-                layoutParams = FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
+                setShadowLayer(16f, 0f, 0f, 0xCC00E5FF.toInt())
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
                 )
+            })
+            addView(TextView(context).apply {
+                text = android.text.format.DateFormat.format("EEE d MMM", java.util.Date()).toString()
+                textSize = 13f
+                setTextColor(0xFF90CAF9.toInt())
+                gravity = Gravity.CENTER
+                setPadding(0, (2 * density).toInt(), 0, 0)
             })
         }
         root.addView(preview)
         root.addView(TextView(context).apply {
             text = "Reloj Romaster"
             setTextColor(0xFFE0E0E0.toInt())
-            textSize = 12f
+            textSize = 13f
             gravity = Gravity.CENTER
-            maxLines = 2
-            setPadding(0, (6 * density).toInt(), 0, 0)
+            setPadding(0, (8 * density).toInt(), 0, 0)
         })
         root.addView(TextView(context).apply {
-            text = "4 × 2"
+            text = "5 × 2"
             setTextColor(0xFF888888.toInt())
             textSize = 11f
             gravity = Gravity.CENTER
         })
         root.setOnClickListener { onPickClock?.invoke() }
-        attachLongPressDrag(root, 4, 2) { sx, sy, ev ->
+        attachLongPressDrag(root, 5, 2) { sx, sy, ev ->
             onLongPressDragClock?.invoke(sx, sy, ev)
         }
         return root
     }
 
-private fun makeDrawerEntry(density: Float): View {
+    private fun makeDrawerEntry(density: Float): View {
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL

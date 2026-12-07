@@ -21,17 +21,47 @@ object DefaultHomeLayout {
         "com.google.android.ext.services"
     )
 
+    // Stock dialers only — never 3rd-party (Truecaller/Telegram/WhatsApp)
     private val PHONE_PKGS = listOf(
         "com.google.android.dialer",
         "com.android.dialer",
         "com.samsung.android.dialer",
-        "com.android.phone"
+        "com.samsung.android.contacts",
+        "com.android.contacts",
+        "com.google.android.contacts",
+        "com.miui.contacts",
+        "com.android.incallui",
+        "com.huawei.contacts",
+        "com.sonymobile.android.dialer",
+        "com.oneplus.dialer",
+        "com.coloros.dialer",
+        "com.oppo.contacts",
+        "com.vivo.contacts",
+        "com.motorola.contacts",
+        "com.asus.contacts"
     )
+    // Stock SMS only — never Telegram/WhatsApp/FB Messenger
     private val MESSAGES_PKGS = listOf(
         "com.google.android.apps.messaging",
         "com.android.mms",
         "com.samsung.android.messaging",
-        "com.android.messaging"
+        "com.android.messaging",
+        "com.google.android.apps.dynamite", // not preferred but not TG
+        "com.miui.mms",
+        "com.huawei.message",
+        "com.sonymobile.android.messaging",
+        "com.oneplus.mms",
+        "com.coloros.mms",
+        "com.android.mms.service",
+        "com.motorola.messaging",
+        "com.asus.message"
+    )
+    private val MESSAGES_EXCLUDE = setOf(
+        "org.telegram.messenger", "org.telegram.messenger.web",
+        "org.thunderdog.challegram", "com.whatsapp", "com.whatsapp.w4b",
+        "com.facebook.orca", "com.facebook.mlite", "com.viber.voip",
+        "com.discord", "com.skype.raider", "jp.naver.line.android",
+        "com.snapchat.android", "com.instagram.android"
     )
     private val CAMERA_PKGS = listOf(
         "com.motorola.camera3",
@@ -59,19 +89,11 @@ object DefaultHomeLayout {
         "com.android.settings"
     )
 
-    fun build(allApps: List<AppInfo>): List<HomeItem> {
+    fun build(context: android.content.Context, allApps: List<AppInfo>): List<HomeItem> {
         val items = mutableListOf<HomeItem>()
         val usedKeys = mutableSetOf<String>()
 
         fun takeByPackages(pkgs: List<String>): AppInfo? {
-            for (pkg in pkgs) {
-                val app = allApps.find { it.packageName == pkg && "${it.packageName}/${it.activityName}" !in usedKeys }
-                if (app != null) {
-                    usedKeys += app.uniqueId
-                    return app
-                }
-            }
-            // Fallback: any activity under package
             for (pkg in pkgs) {
                 val app = allApps.find { it.packageName == pkg && it.uniqueId !in usedKeys }
                 if (app != null) {
@@ -82,12 +104,118 @@ object DefaultHomeLayout {
             return null
         }
 
+        fun takeByLabelHints(hints: List<String>): AppInfo? {
+            val hl = hints.map { it.lowercase() }
+            val app = allApps.firstOrNull { a ->
+                a.uniqueId !in usedKeys && hl.any { h -> a.label.lowercase().contains(h) }
+            }
+            if (app != null) {
+                usedKeys += app.uniqueId
+                return app
+            }
+            return null
+        }
+
+
+        /** Prefer the system default dialer / contacts app among launcher activities. */
+        fun resolvePhone(): AppInfo? {
+            // 1) Default dialer activity via ACTION_DIAL
+            try {
+                val dial = android.content.Intent(android.content.Intent.ACTION_DIAL).apply {
+                    data = android.net.Uri.parse("tel:")
+                }
+                val ri = context.packageManager.resolveActivity(dial, 0)
+                val pkg = ri?.activityInfo?.packageName
+                val act = ri?.activityInfo?.name
+                if (pkg != null) {
+                    allApps.find { it.packageName == pkg && (act == null || it.activityName == act) && it.uniqueId !in usedKeys }?.let {
+                        usedKeys += it.uniqueId
+                        return it
+                    }
+                    allApps.find { it.packageName == pkg && it.uniqueId !in usedKeys }?.let {
+                        usedKeys += it.uniqueId
+                        return it
+                    }
+                }
+            } catch (_: Exception) {}
+            // 2) TelecomManager default dialer package (API 23+)
+            try {
+                if (android.os.Build.VERSION.SDK_INT >= 23) {
+                    val tm = context.getSystemService(android.content.Context.TELECOM_SERVICE) as? android.telecom.TelecomManager
+                    val pkg = tm?.defaultDialerPackage
+                    if (!pkg.isNullOrBlank()) {
+                        allApps.find { it.packageName == pkg && it.uniqueId !in usedKeys }?.let {
+                            usedKeys += it.uniqueId
+                            return it
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+            // 3) Known stock packages only
+            return takeByPackages(PHONE_PKGS)
+                ?: takeByLabelHints(listOf("teléfono", "telefono", "phone", "dialer", "llamadas"))
+        }
+
+        fun resolveMessages(): AppInfo? {
+            try {
+                val sms = android.content.Intent(android.content.Intent.ACTION_SENDTO).apply {
+                    data = android.net.Uri.parse("smsto:")
+                }
+                val ri = context.packageManager.resolveActivity(sms, 0)
+                val pkg = ri?.activityInfo?.packageName
+                val act = ri?.activityInfo?.name
+                if (pkg != null && pkg !in MESSAGES_EXCLUDE) {
+                    allApps.find { it.packageName == pkg && (act == null || it.activityName == act) && it.uniqueId !in usedKeys }?.let {
+                        usedKeys += it.uniqueId
+                        return it
+                    }
+                    allApps.find { it.packageName == pkg && it.uniqueId !in usedKeys }?.let {
+                        usedKeys += it.uniqueId
+                        return it
+                    }
+                }
+            } catch (_: Exception) {}
+            // RoleManager default SMS (API 29+)
+            try {
+                if (android.os.Build.VERSION.SDK_INT >= 29) {
+                    val rm = context.getSystemService(android.app.role.RoleManager::class.java)
+                    if (rm != null && rm.isRoleAvailable(android.app.role.RoleManager.ROLE_SMS)) {
+                        // getDefaultSmsPackage via Telephony.Sms
+                        val pkg = android.provider.Telephony.Sms.getDefaultSmsPackage(context)
+                        if (!pkg.isNullOrBlank() && pkg !in MESSAGES_EXCLUDE) {
+                            allApps.find { it.packageName == pkg && it.uniqueId !in usedKeys }?.let {
+                                usedKeys += it.uniqueId
+                                return it
+                            }
+                        }
+                    }
+                } else {
+                    val pkg = android.provider.Telephony.Sms.getDefaultSmsPackage(context)
+                    if (!pkg.isNullOrBlank() && pkg !in MESSAGES_EXCLUDE) {
+                        allApps.find { it.packageName == pkg && it.uniqueId !in usedKeys }?.let {
+                            usedKeys += it.uniqueId
+                            return it
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+            return takeByPackages(MESSAGES_PKGS.filter { it !in MESSAGES_EXCLUDE })
+                ?: takeByLabelHints(listOf("mensajes", "messages", "messaging", "sms", "mensaje"))
+                    ?.takeIf { it.packageName !in MESSAGES_EXCLUDE }
+        }
+
         // ── Google folder (page 0, bottom-left) ─────────────────────────────
+        // Reserve dock essentials first so the Google folder cannot swallow them
+        val reservedPhone = resolvePhone()
+        val reservedMessages = resolveMessages()
+
         val googleMembers = allApps
             .filter { app ->
                 val p = app.packageName
                 GOOGLE_PKG_PREFIXES.any { p.startsWith(it) } &&
                     p !in GOOGLE_FOLDER_EXCLUDE &&
+                    p !in PHONE_PKGS &&
+                    p !in MESSAGES_PKGS &&
                     app.uniqueId !in usedKeys &&
                     // Skip pure services / no UI if label is empty
                     app.label.isNotBlank()
@@ -167,8 +295,8 @@ object DefaultHomeLayout {
             )
             dockX++
         }
-        addDock(takeByPackages(PHONE_PKGS))
-        addDock(takeByPackages(MESSAGES_PKGS))
+        addDock(reservedPhone)
+        addDock(reservedMessages)
         // Drawer shortcut in the middle
         items += HomeItem(
             id = "drawer_" + UUID.randomUUID().toString().take(8),

@@ -86,14 +86,18 @@ class DrawerGroupsActivity : AppCompatActivity() {
                 }
             }
             row.addView(TextView(this).apply {
-                text = g.name
+                text = if (g.isSmart) "✦ ${g.name}" else g.name
                 textSize = 17f
-                setTextColor(0xFFFFFFFF.toInt())
+                setTextColor(if (g.isSmart) 0xFF69F0AE.toInt() else 0xFFFFFFFF.toInt())
             })
             row.addView(TextView(this).apply {
-                text = if (g.members.isEmpty()) "Sin aplicaciones"
+                val base = if (g.members.isEmpty()) "Sin aplicaciones"
                 else g.members.take(4).joinToString(", ") { it.label } +
                     if (g.members.size > 4) "…" else ""
+                text = if (g.isSmart) {
+                    val st = if (g.enabled) "Smart Folder" else "Smart Folder (deshabilitado)"
+                    "$st · $base"
+                } else base
                 textSize = 13f
                 setTextColor(0x99FFFFFF.toInt())
             })
@@ -125,17 +129,31 @@ class DrawerGroupsActivity : AppCompatActivity() {
     }
 
     private fun groupMenu(g: DrawerGroup) {
-        val items = arrayOf("Editar nombre", "Seleccionar aplicaciones", "Eliminar")
+        val items = if (g.isSmart) {
+            arrayOf(
+                "Editar nombre",
+                "Seleccionar aplicaciones",
+                if (g.enabled) "Deshabilitar" else "Habilitar"
+            )
+        } else {
+            arrayOf("Editar nombre", "Seleccionar aplicaciones", "Eliminar")
+        }
         AlertDialog.Builder(this)
-            .setTitle(g.name)
+            .setTitle(if (g.isSmart) "✦ ${g.name}" else g.name)
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> renameGroup(g)
                     1 -> editMembers(g)
                     2 -> {
-                        groups.removeAll { it.id == g.id }
-                        store.save(groups)
-                        rebuild()
+                        if (g.isSmart) {
+                            g.enabled = !g.enabled
+                            store.save(groups)
+                            rebuild()
+                        } else {
+                            groups.removeAll { it.id == g.id }
+                            store.save(groups)
+                            rebuild()
+                        }
                     }
                 }
             }

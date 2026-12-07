@@ -216,7 +216,7 @@ class LauncherPrefs(context: Context) {
     }
 
     var folderScrollMode: String
-        get() = prefs.getString("folder_scroll", "vertical") ?: "vertical"
+        get() = prefs.getString("folder_scroll", "pages") ?: "pages"
         set(value) {
             prefs.edit().putString("folder_scroll", value).apply()
         }
