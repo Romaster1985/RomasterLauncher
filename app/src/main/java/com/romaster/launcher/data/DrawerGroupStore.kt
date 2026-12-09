@@ -87,4 +87,56 @@ class DrawerGroupStore(context: Context) {
     fun newGroup(name: String = "Nuevo grupo"): DrawerGroup {
         return DrawerGroup(id = UUID.randomUUID().toString(), name = name)
     }
+
+    /**
+     * Apps the user explicitly removed from Smart Folders ("package/activity").
+     * [SmartFolders.syncToStore] must not auto-re-add these.
+     */
+    fun loadSmartExclusions(): MutableSet<String> {
+        val raw = prefs.getString("smart_exclusions", null) ?: return mutableSetOf()
+        return try {
+            val arr = JSONArray(raw)
+            val out = mutableSetOf<String>()
+            for (i in 0 until arr.length()) out.add(arr.getString(i))
+            out
+        } catch (_: Exception) {
+            mutableSetOf()
+        }
+    }
+
+    fun saveSmartExclusions(keys: Set<String>) {
+        val arr = JSONArray()
+        keys.forEach { arr.put(it) }
+        prefs.edit().putString("smart_exclusions", arr.toString()).apply()
+    }
+
+    fun addSmartExclusion(packageName: String, activityName: String) {
+        val keys = loadSmartExclusions()
+        keys.add("$packageName/$activityName")
+        saveSmartExclusions(keys)
+    }
+
+    fun removeSmartExclusion(packageName: String, activityName: String) {
+        val keys = loadSmartExclusions()
+        if (keys.remove("$packageName/$activityName")) saveSmartExclusions(keys)
+    }
+
+    /**
+     * Diff previous vs new member keys ("pkg/act").
+     * Removed keys are excluded from smart auto-fill; re-added keys clear the exclusion.
+     */
+    fun applySmartMemberDiff(previousKeys: Set<String>, newKeys: Set<String>) {
+        val removed = previousKeys - newKeys
+        val added = newKeys - previousKeys
+        if (removed.isEmpty() && added.isEmpty()) return
+        val keys = loadSmartExclusions()
+        var changed = false
+        for (k in removed) {
+            if (keys.add(k)) changed = true
+        }
+        for (k in added) {
+            if (keys.remove(k)) changed = true
+        }
+        if (changed) saveSmartExclusions(keys)
+    }
 }

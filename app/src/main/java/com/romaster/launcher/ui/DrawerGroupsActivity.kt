@@ -241,6 +241,7 @@ class DrawerGroupsActivity : AppCompatActivity() {
             .setTitle(g.name)
             .setView(scroll)
             .setPositiveButton("Guardar") { d, _ ->
+                val previousKeys = selected.toSet()
                 g.members.clear()
                 for (i in apps.indices) {
                     if (checked[i]) {
@@ -248,6 +249,13 @@ class DrawerGroupsActivity : AppCompatActivity() {
                         g.members.add(FolderMember(a.packageName, a.activityName, a.label))
                     }
                 }
+                val newKeys = g.members
+                    .map { it.packageName + "/" + it.activityName }
+                    .toSet()
+                // Destildar → exclusión (no reaparece en smart); tildar de nuevo → limpia exclusión
+                try {
+                    store.applySmartMemberDiff(previousKeys, newKeys)
+                } catch (_: Exception) {}
                 store.save(groups)
                 rebuild()
                 d.dismiss()

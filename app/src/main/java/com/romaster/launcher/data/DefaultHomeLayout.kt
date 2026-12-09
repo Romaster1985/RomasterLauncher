@@ -252,7 +252,7 @@ object DefaultHomeLayout {
             )
         }
 
-        // Clock widget (page 0, top center-ish) — 4×2 own widget
+        // Clock widget (page 0, top) — 5×2 matches the widget picker default
         items += HomeItem(
             id = "clock_" + UUID.randomUUID().toString().take(8),
             packageName = "com.romaster.launcher",
@@ -261,7 +261,7 @@ object DefaultHomeLayout {
             screen = 0,
             cellX = 0,
             cellY = 0,
-            spanX = 4,
+            spanX = 5,
             spanY = 2,
             isClockWidget = true
         )

@@ -1138,6 +1138,15 @@ class HomeActivity : AppCompatActivity() {
         }
     }
 
+    /** Icon with optional unread badge overlay. */
+    private fun badgedAppIcon(app: AppInfo, sizePx: Int): android.graphics.drawable.Drawable? {
+        val base = scaledAppIcon(app, sizePx) ?: safeIcon(app.icon) ?: return null
+        if (!prefs.badgesEnabled) return base
+        val count = try { com.romaster.launcher.data.BadgeStore.get(app.packageName) } catch (_: Exception) { 0 }
+        if (count <= 0) return base
+        return BadgeDrawable(base.mutate(), count, prefs)
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun createDesktopIconView(app: AppInfo, item: HomeItem): View {
         val density = resources.displayMetrics.density
@@ -1157,7 +1166,7 @@ class HomeActivity : AppCompatActivity() {
         val image = ImageView(this).apply {
             layoutParams = LinearLayout.LayoutParams(iconSize, iconSize)
             scaleType = ImageView.ScaleType.FIT_CENTER
-            setImageDrawable(scaledAppIcon(app, iconSize) ?: safeIcon(app.icon))
+            setImageDrawable(badgedAppIcon(app, iconSize) ?: safeIcon(app.icon))
             elevation = 2 * density
         }
         val label = TextView(this).apply {
@@ -1314,11 +1323,7 @@ class HomeActivity : AppCompatActivity() {
             onCancelElevate = { v ->
                 v.animate().scaleX(1f).scaleY(1f).translationZ(0f).setDuration(100).start()
             },
-            onHideApp = { app ->
-                prefs.setHidden(app.packageName, true)
-                submitDrawerApps(allApps)
-                Toast.makeText(this, "Oculta: ${app.label}", Toast.LENGTH_SHORT).show()
-            },
+            onHideApp = { app -> hideAppEverywhere(app) },
             onGroupClick = { groupId, view -> runIconClickAnim(view) { openDrawerGroup(groupId) } },
             onGroupLongPress = { groupId, view -> showDrawerGroupOptions(groupId, view) },
             onStartGroupDrag = { groupId, view, ev ->
@@ -2058,6 +2063,29 @@ class HomeActivity : AppCompatActivity() {
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        // ── Widget resize in progress: block drawer / page / notification gestures ──
+        // Handles still receive the event via the normal child dispatch path.
+        if (resizingWidgetId != null) {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                    try {
+                        binding.homeRoot.requestDisallowInterceptTouchEvent(true)
+                        binding.desktopContainer.requestDisallowInterceptTouchEvent(true)
+                    } catch (_: Exception) {}
+                    // Prevent gesture trackers from treating the resize drag as a swipe
+                    drawerGestureActive = false
+                    pageSwipeActive = false
+                    dockPageSwipeActive = false
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    try {
+                        binding.homeRoot.requestDisallowInterceptTouchEvent(false)
+                        binding.desktopContainer.requestDisallowInterceptTouchEvent(false)
+                    } catch (_: Exception) {}
+                }
+            }
+        }
+
         // ── Drag shadow tracking ──
         if (draggingApp != null && (dragShadow != null || draggingWidgetView != null)) {
             when (ev.actionMasked) {
@@ -2214,8 +2242,11 @@ class HomeActivity : AppCompatActivity() {
                     }
 
                     // ── Drawer open/close + notifications (not on dock / not on widget stack) ──
+                    // Never while resizing a widget — dragging the bottom handle is a vertical
+                    // move and used to open the notification shade by accident.
                     if (currentPopup == null && !touchStartedOnDock && !touchStartedOnWidgetStack &&
-                        !touchStartedOnGifSwipe && !isOverviewMode && !pageSwipeActive
+                        !touchStartedOnGifSwipe && !isOverviewMode && !pageSwipeActive &&
+                        resizingWidgetId == null && !iconLongPressActive
                     ) {
                         // As soon as the finger moves vertically while the drawer is open,
                         // kill any pending long-press on grid items so a folder/app cannot
@@ -4056,7 +4087,8 @@ class HomeActivity : AppCompatActivity() {
         val size = if (drawerIconPx > 0) drawerIconPx else (52 * resources.displayMetrics.density).toInt()
         for (g in groups) {
             val previewMembers = g.members.take(4)
-            val displayName = if (g.isSmart) "✦ ${g.name}" else g.name
+            // Smart folders: no diamond, green label (handled in adapter via isSmart)
+            val displayName = g.name.removePrefix("✦ ").trim().ifBlank { g.name }
             val fakeFolder = HomeItem(
                 id = g.id,
                 packageName = "",
@@ -4068,7 +4100,7 @@ class HomeActivity : AppCompatActivity() {
                 folderMembers = previewMembers.toMutableList()
             )
             val icon = createFolderPreviewDrawable(fakeFolder, size)
-            groupRows += AppIconAdapter.Row.Group(g.id, displayName, icon)
+            groupRows += AppIconAdapter.Row.Group(g.id, displayName, icon, isSmart = g.isSmart)
         }
         val visible = visibleApps.filter {
             "${it.packageName}/${it.activityName}" !in groupedKeys
@@ -4101,30 +4133,31 @@ class HomeActivity : AppCompatActivity() {
             }
             elevation = 24f * density
         }
-        fun addRow(label: String, action: () -> Unit) {
-            panel.addView(TextView(this).apply {
-                text = label
-                textSize = 15f
-                setTextColor(0xFFFFFFFF.toInt())
-                setPadding((8 * density).toInt(), (14 * density).toInt(), (8 * density).toInt(), (14 * density).toInt())
-                isClickable = true
-                setOnClickListener {
-                    dismissCurrentPopup()
-                    iconLongPressActive = false
-                    action()
-                }
-            })
-        }
-        val title = if (group.isSmart) "✦ ${group.name}" else group.name
+        val title = group.name.removePrefix("✦ ").trim()
         panel.addView(TextView(this).apply {
             text = title
             textSize = 13f
-            setTextColor(0xFF90CAF9.toInt())
-            setPadding((8 * density).toInt(), (6 * density).toInt(), (8 * density).toInt(), (10 * density).toInt())
+            setTextColor(if (group.isSmart) 0xFF69F0AE.toInt() else 0xFF90CAF9.toInt())
+            setPadding((12 * density).toInt(), (6 * density).toInt(), (12 * density).toInt(), (10 * density).toInt())
         })
-        addRow("Abrir") { openDrawerGroup(groupId) }
-        addRow("Agregar al escritorio") { startDrawerGroupDrag(groupId, anchor, null) }
-        addRow("Editar nombre") {
+        menuIconRow(panel, R.drawable.icon_folder_open, "Abrir") { openDrawerGroup(groupId) }
+        menuIconRow(panel, R.drawable.icon_folder_add_desk, "Agregar al escritorio") {
+            startDrawerGroupDrag(groupId, anchor, null)
+        }
+        menuIconRow(panel, R.drawable.icon_stack_edit, "Seleccionar apps") {
+            val folderItem = HomeItem(
+                id = "drawer_group_" + groupId,
+                packageName = "",
+                activityName = "",
+                label = group.name,
+                cellX = 0, cellY = 0, screen = currentPage,
+                isFolder = true,
+                folderName = group.name.removePrefix("✦ ").trim().ifBlank { group.name },
+                folderMembers = group.members.toMutableList()
+            )
+            showFolderAppPicker(folderItem)
+        }
+        menuIconRow(panel, R.drawable.icon_edit, "Editar nombre") {
             val input = android.widget.EditText(this).apply {
                 setText(group.name.removePrefix("✦ ").trim())
                 setSelectAllOnFocus(true)
@@ -4138,7 +4171,6 @@ class HomeActivity : AppCompatActivity() {
                         try {
                             val groups = drawerGroupStore.load().toMutableList()
                             val g = groups.find { it.id == groupId } ?: return@setPositiveButton
-                            // Keep smartCategory; only display name changes
                             val idx = groups.indexOfFirst { it.id == groupId }
                             if (idx >= 0) {
                                 groups[idx] = g.copy(name = newName)
@@ -4152,7 +4184,7 @@ class HomeActivity : AppCompatActivity() {
                 .show()
         }
         if (group.isSmart) {
-            addRow("Desactivar grupo") {
+            menuIconRow(panel, R.drawable.icon_folder_switch_off, "Desactivar grupo") {
                 try {
                     val groups = drawerGroupStore.load().toMutableList()
                     val idx = groups.indexOfFirst { it.id == groupId }
@@ -4165,7 +4197,7 @@ class HomeActivity : AppCompatActivity() {
                 } catch (_: Exception) {}
             }
         } else {
-            addRow("Eliminar grupo") {
+            menuIconRow(panel, R.drawable.icon_delete_folder, "Eliminar grupo") {
                 try {
                     val groups = drawerGroupStore.load().filter { it.id != groupId }
                     drawerGroupStore.save(groups)
@@ -4453,7 +4485,7 @@ class HomeActivity : AppCompatActivity() {
                 minimumWidth = iconPx
                 minimumHeight = iconPx
                 scaleType = ImageView.ScaleType.FIT_CENTER
-                setImageDrawable(scaledAppIcon(app, iconPx) ?: safeIcon(app.icon))
+                setImageDrawable(badgedAppIcon(app, iconPx) ?: safeIcon(app.icon))
                 // Avoid residual scale from previous page animation
                 scaleX = 1f
                 scaleY = 1f
@@ -4494,33 +4526,35 @@ class HomeActivity : AppCompatActivity() {
                 showDrawerShortcutOptions(item, iconView, fromDock = true)
                 return@Runnable
             }
-            val popup = PopupMenu(this@HomeActivity, iconView, Gravity.TOP)
-            popup.menu.add(0, 1, 0, "Quitar del dock")
-            popup.menu.add(0, 2, 1, "Info de la app")
-            popup.setOnMenuItemClickListener { mi ->
-                when (mi.itemId) {
-                    1 -> {
-                        dockItems.removeAll { it.id == item.id }
-                        dockItems.forEachIndexed { idx, hi -> hi.cellX = idx }
-                        saveAllItems()
-                        if (dockPageIndex >= dockPageCount()) {
-                            dockPageIndex = (dockPageCount() - 1).coerceAtLeast(0)
-                        }
-                        renderDock()
-                    }
-                    2 -> openAppInfo(app)
+            dismissCurrentPopup()
+            dismissStackMenu()
+            iconLongPressActive = true
+            val density = resources.displayMetrics.density
+            val panel = LinearLayout(this@HomeActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding((4 * density).toInt(), (6 * density).toInt(), (4 * density).toInt(), (6 * density).toInt())
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    cornerRadius = 14f * density
+                    setColor(0xF0222224.toInt())
+                    setStroke((1 * density).toInt(), 0x33FFFFFF)
                 }
-                true
+                elevation = 28f * density
             }
-            popup.setOnDismissListener {
-                if (draggingApp == null) {
-                    resetElevation(iconView)
-                    iconLongPressActive = false
+            menuIconRow(panel, R.drawable.icon_delete, "Quitar del dock") {
+                resetElevation(iconView)
+                dockItems.removeAll { it.id == item.id }
+                dockItems.forEachIndexed { idx, hi -> hi.cellX = idx }
+                saveAllItems()
+                if (dockPageIndex >= dockPageCount()) {
+                    dockPageIndex = (dockPageCount() - 1).coerceAtLeast(0)
                 }
-                if (currentPopup == popup) currentPopup = null
+                renderDock()
             }
-            currentPopup = popup
-            popup.show()
+            menuIconRow(panel, R.drawable.icon_info, "Info de la app") {
+                resetElevation(iconView)
+                openAppInfo(app)
+            }
+            showFloatingMenuNear(panel, iconView)
         }
         return View.OnTouchListener { v, ev ->
             when (ev.actionMasked) {
@@ -7915,12 +7949,23 @@ class HomeActivity : AppCompatActivity() {
         val density = resources.displayMetrics.density
         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
         val longTimeout = ViewConfiguration.getLongPressTimeout().toLong()
+        val triggers = gifReactionTriggers(item)
+        val needsTap = TriggerKind.TAP in triggers
+        val needsDouble = TriggerKind.DOUBLE_TAP in triggers
+        val needsSwipe = triggers.any {
+            it == TriggerKind.SWIPE_UP || it == TriggerKind.SWIPE_DOWN ||
+                it == TriggerKind.SWIPE_LEFT || it == TriggerKind.SWIPE_RIGHT
+        }
+        val doubleTimeout = ViewConfiguration.getDoubleTapTimeout().toLong()
 
         val wrap = object : FrameLayout(this@HomeActivity) {
             private var downX = 0f
             private var downY = 0f
+            private var downTime = 0L
             private var longPressArmed = false
             private var dragStarted = false
+            private var lastTapUpTime = 0L
+            private var waitingSecondTap = false
             private var pressGen = longPressGeneration
             private val stillSlop = (touchSlop * 0.45f).coerceAtLeast(4f)
             private val arm = Runnable {
@@ -7932,6 +7977,7 @@ class HomeActivity : AppCompatActivity() {
                 if (dragStarted) return@Runnable
                 longPressArmed = true
                 iconLongPressActive = true
+                waitingSecondTap = false
                 try { performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS) } catch (_: Exception) {}
                 animate().scaleX(1.04f).scaleY(1.04f).setDuration(100).start()
                 showClockOptionsMenu(item, this)
@@ -7941,6 +7987,7 @@ class HomeActivity : AppCompatActivity() {
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         downX = ev.rawX; downY = ev.rawY
+                        downTime = android.os.SystemClock.elapsedRealtime()
                         longPressArmed = false; dragStarted = false
                         pressGen = longPressGeneration
                         removeCallbacks(arm)
@@ -7964,7 +8011,6 @@ class HomeActivity : AppCompatActivity() {
                     MotionEvent.ACTION_UP -> {
                         removeCallbacks(arm)
                         if (longPressArmed && !dragStarted) {
-                            // Menu already shown on arm
                             return true
                         }
                         longPressArmed = false
@@ -7974,6 +8020,7 @@ class HomeActivity : AppCompatActivity() {
                         removeCallbacks(arm)
                         longPressArmed = false
                         dragStarted = false
+                        waitingSecondTap = false
                         iconLongPressActive = false
                         animate().scaleX(1f).scaleY(1f).setDuration(80).start()
                     }
@@ -7983,8 +8030,21 @@ class HomeActivity : AppCompatActivity() {
 
             override fun onTouchEvent(ev: MotionEvent): Boolean {
                 when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = ev.rawX; downY = ev.rawY
+                        downTime = android.os.SystemClock.elapsedRealtime()
+                        longPressArmed = false; dragStarted = false
+                        pressGen = longPressGeneration
+                        removeCallbacks(arm)
+                        if (resizingWidgetId == null && !isDrawerOpen && !pageSwipeActive && !drawerGestureActive) {
+                            postDelayed(arm, longTimeout)
+                        }
+                        return true
+                    }
                     MotionEvent.ACTION_MOVE -> {
-                        val dist = hypot((ev.rawX - downX).toDouble(), (ev.rawY - downY).toDouble()).toFloat()
+                        val dx = ev.rawX - downX
+                        val dy = ev.rawY - downY
+                        val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
                         if (!longPressArmed && dist > stillSlop) {
                             removeCallbacks(arm)
                         }
@@ -8002,12 +8062,48 @@ class HomeActivity : AppCompatActivity() {
                         if (longPressArmed && !dragStarted) {
                             return true
                         }
+                        val dist = hypot((ev.rawX - downX).toDouble(), (ev.rawY - downY).toDouble()).toFloat()
+                        val elapsed = android.os.SystemClock.elapsedRealtime() - downTime
+                        // Swipe reactions on clock
+                        if (needsSwipe && dist > touchSlop * 1.5f && !dragStarted && !longPressArmed) {
+                            val adx = kotlin.math.abs(ev.rawX - downX)
+                            val ady = kotlin.math.abs(ev.rawY - downY)
+                            val trigger = when {
+                                ady > adx && (ev.rawY - downY) < 0 -> TriggerKind.SWIPE_UP
+                                ady > adx && (ev.rawY - downY) > 0 -> TriggerKind.SWIPE_DOWN
+                                adx >= ady && (ev.rawX - downX) < 0 -> TriggerKind.SWIPE_LEFT
+                                else -> TriggerKind.SWIPE_RIGHT
+                            }
+                            fireGifReaction(item, trigger, this)
+                            return true
+                        }
+                        // Tap / double-tap reactions
+                        if (!dragStarted && !longPressArmed && dist <= touchSlop * 1.5f && elapsed < longTimeout) {
+                            val now = android.os.SystemClock.elapsedRealtime()
+                            if (needsDouble && waitingSecondTap && now - lastTapUpTime <= doubleTimeout) {
+                                waitingSecondTap = false
+                                fireGifReaction(item, TriggerKind.DOUBLE_TAP, this)
+                            } else if (needsDouble) {
+                                waitingSecondTap = true
+                                lastTapUpTime = now
+                                postDelayed({
+                                    if (waitingSecondTap) {
+                                        waitingSecondTap = false
+                                        if (needsTap) fireGifReaction(item, TriggerKind.TAP, this)
+                                    }
+                                }, doubleTimeout)
+                            } else if (needsTap) {
+                                fireGifReaction(item, TriggerKind.TAP, this)
+                            }
+                        }
                         longPressArmed = false
+                        animate().scaleX(1f).scaleY(1f).setDuration(80).start()
                     }
                     MotionEvent.ACTION_CANCEL -> {
                         removeCallbacks(arm)
                         longPressArmed = false
                         dragStarted = false
+                        waitingSecondTap = false
                         iconLongPressActive = false
                     }
                 }
@@ -8557,10 +8653,21 @@ class HomeActivity : AppCompatActivity() {
 
     private fun showPlacementModeDialog(item: HomeItem) {
         val modes = arrayOf("Grilla", "Libre")
+        val icons = intArrayOf(R.drawable.icon_snap_to_grid, R.drawable.icon_free_position)
         val checked = if (item.freePlacement) 1 else 0
+        val adapter = object : android.widget.ArrayAdapter<String>(this, android.R.layout.select_dialog_singlechoice, modes) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val v = super.getView(position, convertView, parent) as TextView
+                try {
+                    menuIcon(icons[position])?.let { v.setCompoundDrawables(it, null, null, null) }
+                    v.compoundDrawablePadding = (12 * resources.displayMetrics.density).toInt()
+                } catch (_: Exception) {}
+                return v
+            }
+        }
         AlertDialog.Builder(this)
             .setTitle("Modo de ubicación")
-            .setSingleChoiceItems(modes, checked) { dialog, which ->
+            .setSingleChoiceItems(adapter, checked) { dialog, which ->
                 val live = homeItems.find { it.id == item.id } ?: item
                 if (which == 1) {
                     // Switch to free: seed pixel pos/size from current grid rect
@@ -8615,6 +8722,72 @@ class HomeActivity : AppCompatActivity() {
             .show()
     }
 
+    /** Enable icons on a system PopupMenu (hidden by default on many OEMs). */
+    private fun enablePopupIcons(popup: PopupMenu) {
+        try {
+            val m = popup.menu.javaClass.getDeclaredMethod(
+                "setOptionalIconsVisible",
+                Boolean::class.javaPrimitiveType
+            )
+            m.isAccessible = true
+            m.invoke(popup.menu, true)
+        } catch (_: Exception) {}
+    }
+
+    private fun menuIcon(resId: Int): android.graphics.drawable.Drawable? {
+        return try {
+            getDrawable(resId)?.mutate()?.also {
+                val sz = (22 * resources.displayMetrics.density).toInt()
+                it.setBounds(0, 0, sz, sz)
+            }
+        } catch (_: Exception) { null }
+    }
+
+    /** Horizontal icon + label row for custom floating menus. */
+    private fun menuIconRow(
+        parent: LinearLayout,
+        iconRes: Int,
+        label: String,
+        onClick: () -> Unit
+    ) {
+        val density = resources.displayMetrics.density
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((12 * density).toInt(), (11 * density).toInt(), (16 * density).toInt(), (11 * density).toInt())
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                dismissStackMenu()
+                dismissCurrentPopup()
+                iconLongPressActive = false
+                onClick()
+            }
+        }
+        row.addView(ImageView(this).apply {
+            // Compact circular icon assets — keep visual size modest so labels aren't squeezed
+            layoutParams = LinearLayout.LayoutParams((20 * density).toInt(), (20 * density).toInt()).apply {
+                marginEnd = (10 * density).toInt()
+            }
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            adjustViewBounds = true
+            try { setImageResource(iconRes) } catch (_: Exception) {}
+            imageAlpha = 230
+        })
+        row.addView(TextView(this).apply {
+            text = label
+            textSize = 15f
+            setTextColor(0xFFFFFFFF.toInt())
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        })
+        parent.addView(row)
+    }
+
     private fun showClockOptionsMenu(item: HomeItem, anchor: View) {
         dismissCurrentPopup()
         iconLongPressActive = true
@@ -8622,47 +8795,32 @@ class HomeActivity : AppCompatActivity() {
         val density = resources.displayMetrics.density
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding((16 * density).toInt(), (10 * density).toInt(), (16 * density).toInt(), (10 * density).toInt())
+            setPadding((4 * density).toInt(), (6 * density).toInt(), (4 * density).toInt(), (6 * density).toInt())
             background = android.graphics.drawable.GradientDrawable().apply {
                 cornerRadius = 12f * density
                 setColor(0xEE1A1A1A.toInt())
             }
             elevation = 24f * density
         }
-        fun addRow(label: String, action: () -> Unit) {
-            panel.addView(TextView(this).apply {
-                text = label
-                textSize = 15f
-                setTextColor(0xFFFFFFFF.toInt())
-                setPadding((8 * density).toInt(), (14 * density).toInt(), (8 * density).toInt(), (14 * density).toInt())
-                isClickable = true
-                isFocusable = true
-                setOnClickListener {
-                    dismissCurrentPopup()
-                    iconLongPressActive = false
-                    action()
-                }
-            })
-        }
-        addRow("Redimensionar") { postShowWidgetResize(item) }
-        addRow("Modo de ubicación") { showPlacementModeDialog(item) }
-        addRow("Reacciones") { openReactionEditor(item) }
-        addRow("Traer al Frente") {
+        menuIconRow(panel, R.drawable.icon_rescale, "Redimensionar") { postShowWidgetResize(item) }
+        menuIconRow(panel, R.drawable.icon_location_mode, "Modo de ubicación") { showPlacementModeDialog(item) }
+        menuIconRow(panel, R.drawable.icon_reactions, "Reacciones") { openReactionEditor(item) }
+        menuIconRow(panel, R.drawable.icon_bring_to_front, "Traer al Frente") {
             item.zOrder = (homeItems.maxOfOrNull { it.zOrder } ?: 0) + 1
             try { saveAllItems() } catch (_: Exception) {}
             desktopNeedsFullRender = true
             renderDesktop()
         }
-        addRow("Mover al Fondo") {
+        menuIconRow(panel, R.drawable.icon_throw_to_bottom, "Mover al Fondo") {
             item.zOrder = (homeItems.minOfOrNull { it.zOrder } ?: 0) - 1
             try { saveAllItems() } catch (_: Exception) {}
             desktopNeedsFullRender = true
             renderDesktop()
         }
-        addRow("Icons Layer") {
+        menuIconRow(panel, R.drawable.icon_ic_layer_order, "Icons Layer") {
             showIconsLayerDialog(item)
         }
-        addRow("Quitar") {
+        menuIconRow(panel, R.drawable.icon_delete, "Quitar") {
             homeItems.removeAll { it.id == item.id }
             try { saveAllItems() } catch (_: Exception) {}
             desktopNeedsFullRender = true
@@ -8711,33 +8869,15 @@ class HomeActivity : AppCompatActivity() {
             elevation = 28f * density
             setPadding((4 * density).toInt(), (6 * density).toInt(), (4 * density).toInt(), (6 * density).toInt())
         }
-        fun addRow(label: String, onClick: () -> Unit) {
-            val row = TextView(this).apply {
-                text = label
-                setTextColor(0xFFFFFFFF.toInt())
-                textSize = 15f
-                setPadding((18 * density).toInt(), (14 * density).toInt(), (22 * density).toInt(), (14 * density).toInt())
-                isClickable = true
-                isFocusable = true
-                setOnClickListener {
-                    dismissStackMenu()
-                    iconLongPressActive = false
-                    onClick()
-                }
-            }
-            card.addView(row)
-        }
-        addRow("Redimensionar") { postShowWidgetResize(item) }
-        addRow("Modo de ubicación") { showPlacementModeDialog(item) }
-        addRow("Cargar imagen / GIF") { openGifFilePicker(item) }
-        addRow("Reacciones") {
-            openReactionEditor(item)
-        }
-        addRow("Aspect Mode") { showGifAspectModeDialog(item) }
-        addRow("Traer al Frente") { bringWidgetToFront(item) }
-        addRow("Mover al Fondo") { sendWidgetToBack(item) }
-        addRow("Icons Layer") { showIconsLayerDialog(item) }
-        addRow("Quitar") {
+        menuIconRow(card, R.drawable.icon_rescale, "Redimensionar") { postShowWidgetResize(item) }
+        menuIconRow(card, R.drawable.icon_location_mode, "Modo de ubicación") { showPlacementModeDialog(item) }
+        menuIconRow(card, R.drawable.icon_edit, "Cargar imagen / GIF") { openGifFilePicker(item) }
+        menuIconRow(card, R.drawable.icon_reactions, "Reacciones") { openReactionEditor(item) }
+        menuIconRow(card, R.drawable.icon_free_position, "Aspect Mode") { showGifAspectModeDialog(item) }
+        menuIconRow(card, R.drawable.icon_bring_to_front, "Traer al Frente") { bringWidgetToFront(item) }
+        menuIconRow(card, R.drawable.icon_throw_to_bottom, "Mover al Fondo") { sendWidgetToBack(item) }
+        menuIconRow(card, R.drawable.icon_ic_layer_order, "Icons Layer") { showIconsLayerDialog(item) }
+        menuIconRow(card, R.drawable.icon_delete, "Quitar") {
             if (item.gifPath.isNotBlank()) {
                 try { File(item.gifPath).delete() } catch (_: Exception) {}
             }
@@ -8747,10 +8887,10 @@ class HomeActivity : AppCompatActivity() {
             renderDesktop()
         }
         card.measure(
-            View.MeasureSpec.makeMeasureSpec((220 * density).toInt(), View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec((240 * density).toInt(), View.MeasureSpec.AT_MOST),
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
         )
-        val mw = card.measuredWidth.coerceAtLeast((160 * density).toInt())
+        val mw = card.measuredWidth.coerceAtLeast((180 * density).toInt())
         val mh = card.measuredHeight
         val loc = IntArray(2)
         anchor.getLocationOnScreen(loc)
@@ -8821,19 +8961,20 @@ class HomeActivity : AppCompatActivity() {
             return
         }
         val popup = PopupMenu(this, anchor, Gravity.END)
-        popup.menu.add(0, 1, 0, "Redimensionar")
-        popup.menu.add(0, 7, 1, "Modo de ubicación")
-        popup.menu.add(0, 3, 2, "Reintentar / actualizar")
+        popup.menu.add(0, 1, 0, "Redimensionar").icon = menuIcon(R.drawable.icon_rescale)
+        popup.menu.add(0, 7, 1, "Modo de ubicación").icon = menuIcon(R.drawable.icon_location_mode)
+        popup.menu.add(0, 3, 2, "Reintentar / actualizar").icon = menuIcon(R.drawable.icon_edit)
         val info = try {
             if (item.appWidgetId >= 0) appWidgetManager.getAppWidgetInfo(item.appWidgetId) else null
         } catch (_: Exception) { null }
         if (info?.configure != null) {
-            popup.menu.add(0, 4, 2, "Configurar widget")
+            popup.menu.add(0, 4, 2, "Configurar widget").icon = menuIcon(R.drawable.icon_edit)
         }
-        popup.menu.add(0, 5, 3, "Traer al Frente")
-        popup.menu.add(0, 6, 4, "Mover al Fondo")
-        popup.menu.add(0, 8, 5, "Icons Layer")
-        popup.menu.add(0, 2, 6, "Quitar")
+        popup.menu.add(0, 5, 3, "Traer al Frente").icon = menuIcon(R.drawable.icon_bring_to_front)
+        popup.menu.add(0, 6, 4, "Mover al Fondo").icon = menuIcon(R.drawable.icon_throw_to_bottom)
+        popup.menu.add(0, 8, 5, "Icons Layer").icon = menuIcon(R.drawable.icon_ic_layer_order)
+        popup.menu.add(0, 2, 6, "Quitar").icon = menuIcon(R.drawable.icon_delete)
+        enablePopupIcons(popup)
         popup.setOnMenuItemClickListener { mi ->
             when (mi.itemId) {
                 1 -> {
@@ -9290,40 +9431,26 @@ class HomeActivity : AppCompatActivity() {
             elevation = 28f * density
             setPadding((4 * density).toInt(), (6 * density).toInt(), (4 * density).toInt(), (6 * density).toInt())
         }
-        fun addRow(label: String, onClick: () -> Unit) {
-            val row = TextView(this).apply {
-                text = label
-                setTextColor(0xFFFFFFFF.toInt())
-                textSize = 15f
-                setPadding((18 * density).toInt(), (14 * density).toInt(), (22 * density).toInt(), (14 * density).toInt())
-                isClickable = true
-                isFocusable = true
-                setOnClickListener {
-                    dismissStackMenu()
-                    iconLongPressActive = false
-                    onClick()
-                }
-            }
-            card.addView(row)
-        }
-        addRow("Redimensionar") { postShowWidgetResize(item) }
-        addRow("Modo de ubicación") { showPlacementModeDialog(item) }
-        addRow("Administrar Widgets") { showStackMemberPicker(item) }
-        addRow("Orden de Pila") { showStackOrderDialog(item) }
-        addRow("Animación") { showStackTransitionPicker(item) }
-        addRow("Quitar este widget") { removeCurrentStackMember(item) }
-        addRow("Traer al Frente") { bringWidgetToFront(item) }
-        addRow("Mover al Fondo") { sendWidgetToBack(item) }
-        addRow("Icons Layer") { showIconsLayerDialog(item) }
+        menuIconRow(card, R.drawable.icon_rescale, "Redimensionar") { postShowWidgetResize(item) }
+        menuIconRow(card, R.drawable.icon_location_mode, "Modo de ubicación") { showPlacementModeDialog(item) }
+        menuIconRow(card, R.drawable.icon_stack_edit, "Administrar Widgets") { showStackMemberPicker(item) }
+        menuIconRow(card, R.drawable.icon_stack_order, "Orden de Pila") { showStackOrderDialog(item) }
+        menuIconRow(card, R.drawable.icon_stack_animation, "Animación") { showStackTransitionPicker(item) }
+        menuIconRow(card, R.drawable.icon_stack_widget_remove, "Quitar este widget") { removeCurrentStackMember(item) }
+        menuIconRow(card, R.drawable.icon_bring_to_front, "Traer al Frente") { bringWidgetToFront(item) }
+        menuIconRow(card, R.drawable.icon_throw_to_bottom, "Mover al Fondo") { sendWidgetToBack(item) }
+        menuIconRow(card, R.drawable.icon_ic_layer_order, "Icons Layer") { showIconsLayerDialog(item) }
+        val swipeIcon = if (item.stackSwipeVertical)
+            R.drawable.icon_stack_verical_swipe else R.drawable.icon_stack_horizontal_swipe
         val swipeLabel = if (item.stackSwipeVertical) "Swipe: Vertical" else "Swipe: Horizontal"
-        addRow(swipeLabel) {
+        menuIconRow(card, swipeIcon, swipeLabel) {
             item.stackSwipeVertical = !item.stackSwipeVertical
             saveAllItems()
             renderDesktop()
             val dir = if (item.stackSwipeVertical) "vertical" else "horizontal"
             Toast.makeText(this, "Swipe $dir", Toast.LENGTH_SHORT).show()
         }
-        addRow("Quitar pila") {
+        menuIconRow(card, R.drawable.icon_delete, "Quitar pila") {
             deleteStackMembers(item)
             homeItems.removeAll { it.id == item.id }
             saveAllItems()
@@ -9522,11 +9649,17 @@ class HomeActivity : AppCompatActivity() {
                             startRawX = ev.rawX
                             startRawY = ev.rawY
                             parent?.requestDisallowInterceptTouchEvent(true)
+                            try {
+                                binding.homeRoot.requestDisallowInterceptTouchEvent(true)
+                                binding.desktopContainer.requestDisallowInterceptTouchEvent(true)
+                            } catch (_: Exception) {}
                             true
                         }
                         MotionEvent.ACTION_MOVE -> {
                             val dx = ev.rawX - startRawX
                             val dy = ev.rawY - startRawY
+                            // Keep claiming the gesture for the whole drag (blocks notification shade)
+                            parent?.requestDisallowInterceptTouchEvent(true)
                             if (item.freePlacement) {
                                 // Free pixel resize — no grid snap
                                 val minPx = (48 * density).toInt()
@@ -9870,6 +10003,21 @@ class HomeActivity : AppCompatActivity() {
         }
     }
 
+    private var badgeReceiverRegistered = false
+    private val badgeReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: android.content.Context?, intent: android.content.Intent?) {
+            if (!prefs.badgesEnabled) return
+            binding.homeRoot.post {
+                try {
+                    desktopNeedsFullRender = true
+                    renderDesktop()
+                    renderDock()
+                    if (::drawerAdapter.isInitialized) drawerAdapter.notifyDataSetChanged()
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
     private fun registerUnlockReceiver() {
         if (unlockReceiverRegistered) return
         try {
@@ -9886,12 +10034,32 @@ class HomeActivity : AppCompatActivity() {
             }
             unlockReceiverRegistered = true
         } catch (_: Exception) {}
+        registerBadgeReceiver()
+    }
+
+    private fun registerBadgeReceiver() {
+        if (badgeReceiverRegistered) return
+        try {
+            val filter = android.content.IntentFilter(com.romaster.launcher.data.BadgeStore.ACTION_BADGES_CHANGED)
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(badgeReceiver, filter, android.content.Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                registerReceiver(badgeReceiver, filter)
+            }
+            badgeReceiverRegistered = true
+        } catch (_: Exception) {}
     }
 
     private fun unregisterUnlockReceiver() {
-        if (!unlockReceiverRegistered) return
-        try { unregisterReceiver(unlockReceiver) } catch (_: Exception) {}
-        unlockReceiverRegistered = false
+        if (unlockReceiverRegistered) {
+            try { unregisterReceiver(unlockReceiver) } catch (_: Exception) {}
+            unlockReceiverRegistered = false
+        }
+        if (badgeReceiverRegistered) {
+            try { unregisterReceiver(badgeReceiver) } catch (_: Exception) {}
+            badgeReceiverRegistered = false
+        }
     }
 
     private fun isKeyguardLocked(): Boolean {
@@ -11315,28 +11483,85 @@ class HomeActivity : AppCompatActivity() {
 
     private fun showDesktopAppOptions(app: AppInfo, item: HomeItem, anchor: View) {
         dismissCurrentPopup()
-        val popup = PopupMenu(this, anchor, Gravity.END)
-        popup.menu.add(0, 1, 0, "Quitar del escritorio")
-        popup.menu.add(0, 2, 1, "Info de la app")
-        popup.menu.add(0, 3, 2, "Desinstalar")
-        popup.setOnMenuItemClickListener { menuItem ->
-            when (menuItem.itemId) {
-                1 -> removeFromHomeWithUndo(item)
-                2 -> openAppInfo(app)
-                3 -> uninstallApp(app)
+        dismissStackMenu()
+        iconLongPressActive = true
+        val density = resources.displayMetrics.density
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((4 * density).toInt(), (6 * density).toInt(), (4 * density).toInt(), (6 * density).toInt())
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 14f * density
+                setColor(0xF0222224.toInt())
+                setStroke((1 * density).toInt(), 0x33FFFFFF)
             }
-            resetElevation(anchor)
-            true
+            elevation = 28f * density
         }
-        popup.setOnDismissListener {
-            if (draggingApp == null) {
-                resetElevation(anchor)
+        menuIconRow(panel, R.drawable.icon_delete, "Quitar del escritorio") {
+            resetElevation(anchor)
+            removeFromHomeWithUndo(item)
+        }
+        menuIconRow(panel, R.drawable.icon_info, "Info de la app") {
+            resetElevation(anchor)
+            openAppInfo(app)
+        }
+        menuIconRow(panel, R.drawable.icon_uninstall, "Desinstalar") {
+            resetElevation(anchor)
+            uninstallApp(app)
+        }
+        showFloatingMenuNear(panel, anchor)
+    }
+
+    /** Measure + place a custom icon menu near [anchor], stored in [stackMenuView].
+     *  When a folder is open, attach the menu to [folderOverlay] so it draws ABOVE the
+     *  folder panel (otherwise the menu ends up under the folder and can't be tapped). */
+    private fun showFloatingMenuNear(panel: LinearLayout, anchor: View) {
+        val density = resources.displayMetrics.density
+        panel.measure(
+            View.MeasureSpec.makeMeasureSpec((260 * density).toInt(), View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val mw = panel.measuredWidth.coerceAtLeast((180 * density).toInt())
+        val mh = panel.measuredHeight
+        // Prefer folder overlay as host so z-order is always above the folder chrome
+        val host: ViewGroup = (folderOverlay as? ViewGroup) ?: binding.homeRoot
+        val loc = IntArray(2)
+        anchor.getLocationOnScreen(loc)
+        val hostLoc = IntArray(2)
+        host.getLocationOnScreen(hostLoc)
+        var x = (loc[0] - hostLoc[0]).toFloat()
+        var y = (loc[1] - hostLoc[1] + anchor.height + (4 * density).toInt()).toFloat()
+        val maxX = (host.width - mw - 8).toFloat().coerceAtLeast(8f)
+        val maxY = (host.height - mh - 8).toFloat().coerceAtLeast(8f)
+        x = x.coerceIn(8f, maxX)
+        y = y.coerceIn(8f, maxY)
+        // Panel itself needs elevation so it paints above the folder card (sibling elevation)
+        panel.elevation = 40f * density
+        panel.translationZ = 40f * density
+        val overlay = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(0x00000000)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                dismissStackMenu()
+                dismissCurrentPopup()
                 iconLongPressActive = false
             }
-            if (currentPopup == popup) currentPopup = null
+            // High elevation + translationZ to beat the folder panel (24dp elev)
+            elevation = 120f * density
+            translationZ = 120f * density
         }
-        currentPopup = popup
-        popup.show()
+        val lp = FrameLayout.LayoutParams(mw, FrameLayout.LayoutParams.WRAP_CONTENT)
+        lp.leftMargin = x.toInt()
+        lp.topMargin = y.toInt()
+        overlay.addView(panel, lp)
+        host.addView(overlay)
+        try { overlay.bringToFront() } catch (_: Exception) {}
+        try { host.invalidate() } catch (_: Exception) {}
+        stackMenuView = overlay
     }
 
     private fun dockDropIndex(rawX: Float): Int {
@@ -11551,30 +11776,47 @@ class HomeActivity : AppCompatActivity() {
 
     private fun showDesktopFolderMenu(item: HomeItem, anchor: View) {
         val live = homeItems.find { it.id == item.id } ?: item
-        val opts = arrayOf(
-            "Editar nombre",
-            "Seleccionar apps",
-            "Desagrupar al escritorio",
-            "Eliminar carpeta"
-        )
-        AlertDialog.Builder(this)
-            .setTitle(live.folderName.ifBlank { "Carpeta" })
-            .setItems(opts) { d, which ->
-                when (which) {
-                    0 -> renameDesktopFolder(live)
-                    1 -> editDesktopFolderMembers(live)
-                    2 -> ungroupFolderToDesktop(live)
-                    3 -> {
-                        homeItems.removeAll { it.id == live.id }
-                        try { saveAllItems() } catch (_: Exception) {}
-                        desktopNeedsFullRender = true
-                        renderDesktop()
-                    }
-                }
-                d.dismiss()
+        dismissCurrentPopup()
+        dismissStackMenu()
+        iconLongPressActive = true
+        val density = resources.displayMetrics.density
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((4 * density).toInt(), (6 * density).toInt(), (4 * density).toInt(), (6 * density).toInt())
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 14f * density
+                setColor(0xF0222224.toInt())
+                setStroke((1 * density).toInt(), 0x33FFFFFF)
             }
-            .setOnDismissListener { releaseIconInteractionBlock(80) }
-            .show()
+            elevation = 28f * density
+        }
+        val title = live.folderName.ifBlank { "Carpeta" }
+        panel.addView(TextView(this).apply {
+            text = title
+            textSize = 13f
+            setTextColor(0xFF90CAF9.toInt())
+            setPadding((12 * density).toInt(), (6 * density).toInt(), (12 * density).toInt(), (8 * density).toInt())
+        })
+        menuIconRow(panel, R.drawable.icon_folder_open, "Abrir") {
+            openFolder(live)
+        }
+        menuIconRow(panel, R.drawable.icon_edit, "Editar nombre") {
+            renameDesktopFolder(live)
+        }
+        menuIconRow(panel, R.drawable.icon_stack_edit, "Seleccionar apps") {
+            // Same picker as the "+" button, without opening the folder first
+            showFolderAppPicker(live)
+        }
+        menuIconRow(panel, R.drawable.icon_ungroup, "Desagrupar al escritorio") {
+            ungroupFolderToDesktop(live)
+        }
+        menuIconRow(panel, R.drawable.icon_delete_folder, "Eliminar carpeta") {
+            homeItems.removeAll { it.id == live.id }
+            try { saveAllItems() } catch (_: Exception) {}
+            desktopNeedsFullRender = true
+            renderDesktop()
+        }
+        showFloatingMenuNear(panel, anchor)
     }
 
     private fun renameDesktopFolder(item: HomeItem) {
@@ -11599,16 +11841,7 @@ class HomeActivity : AppCompatActivity() {
     }
 
     private fun editDesktopFolderMembers(item: HomeItem) {
-        // Reuse existing folder member editor if present; fallback to openFolder
-        try {
-            // Prefer dedicated editor used elsewhere
-            val method = this::class.java.methods.find { it.name.contains("editFolder", ignoreCase = true) }
-            if (method != null) {
-                method.invoke(this, item)
-                return
-            }
-        } catch (_: Exception) {}
-        openFolder(item)
+        showFolderAppPicker(item)
     }
 
     /** Spread folder members onto free desktop cells; create pages if needed. */
@@ -11796,6 +12029,8 @@ class HomeActivity : AppCompatActivity() {
     }
 
     private fun closeFolderOverlay() {
+        // Context menu may be parented under the folder overlay
+        dismissStackMenu()
         val ov = folderOverlay
         if (ov == null) {
             openFolderItem = null
@@ -12365,6 +12600,8 @@ class HomeActivity : AppCompatActivity() {
             .setTitle(folder.folderName.ifBlank { "Carpeta" })
             .setView(scroll)
             .setPositiveButton("Guardar") { d, _ ->
+                val wasOpen = openFolderItem?.id == folder.id
+                val previousKeys = selected.toSet()
                 folder.folderMembers.clear()
                 for (i in apps.indices) {
                     if (checked[i]) {
@@ -12374,14 +12611,28 @@ class HomeActivity : AppCompatActivity() {
                         )
                     }
                 }
+                val newKeys = folder.folderMembers
+                    .map { "${it.packageName}/${it.activityName}" }
+                    .toSet()
                 if (folder.id.startsWith("drawer_group_")) {
+                    // Keep smart auto-fill in sync with manual checkbox edits
+                    try {
+                        drawerGroupStore.applySmartMemberDiff(previousKeys, newKeys)
+                    } catch (_: Exception) {}
                     syncDrawerGroupFromFolder(folder)
                 } else {
+                    // Persist into the live home item if this is a desktop folder
+                    homeItems.find { it.id == folder.id }?.let { live ->
+                        live.folderMembers.clear()
+                        live.folderMembers.addAll(folder.folderMembers)
+                    }
                     saveAllItems()
+                    desktopNeedsFullRender = true
                     renderDesktop()
                 }
                 closeFolderOverlay()
-                openFolder(folder)
+                // Only reopen if the folder was already open (picker from "+"); menu path stays closed
+                if (wasOpen) openFolder(folder)
                 d.dismiss()
             }
             .setNegativeButton("Cancelar") { d, _ -> d.dismiss() }
@@ -12589,6 +12840,10 @@ class HomeActivity : AppCompatActivity() {
 
     /** Instantly remove folder overlay without fade (safe during drag start). */
     private fun forceCloseFolderOverlay() {
+        // Menu may be parented under the folder — drop the reference first
+        if (stackMenuView != null && stackMenuView?.parent === folderOverlay) {
+            stackMenuView = null
+        }
         try {
             folderOverlay?.animate()?.cancel()
             folderOverlay?.let { ov ->
@@ -12620,100 +12875,290 @@ class HomeActivity : AppCompatActivity() {
 
     private fun showFolderAppOptions(app: AppInfo, folder: HomeItem, anchor: View) {
         dismissCurrentPopup()
-        val popup = PopupMenu(this, anchor, Gravity.END)
-        popup.menu.add(0, 1, 0, "Quitar de la carpeta")
-        popup.menu.add(0, 2, 1, "Desagrupar (al escritorio)")
-        popup.menu.add(0, 3, 2, "Info de la app")
-        popup.menu.add(0, 4, 3, "Desinstalar")
-        popup.setOnMenuItemClickListener { menuItem ->
-            when (menuItem.itemId) {
-                1 -> {
-                    folder.folderMembers.removeAll {
-                        it.packageName == app.packageName && it.activityName == app.activityName
-                    }
-                    if (folder.id.startsWith("drawer_group_")) {
-                        syncDrawerGroupFromFolder(folder)
-                        closeFolderOverlay()
-                        openFolder(folder)
-                    } else {
-                        pruneFolder(folder)
-                        saveAllItems()
-                        closeFolderOverlay()
-                        renderDesktop()
-                        if (folder.isFolder && folder.folderMembers.size > 1) openFolder(folder)
-                    }
-                }
-                2 -> {
-                    folder.folderMembers.removeAll {
-                        it.packageName == app.packageName && it.activityName == app.activityName
-                    }
-                    val free = findFirstFreeCell()
-                    if (free != null) {
-                        homeItems.add(
-                            HomeItem(
-                                id = UUID.randomUUID().toString(),
-                                packageName = app.packageName,
-                                activityName = app.activityName,
-                                label = app.label,
-                                screen = currentPage,
-                                cellX = free.x,
-                                cellY = free.y
-                            )
-                        )
-                    }
-                    if (folder.id.startsWith("drawer_group_")) {
-                        syncDrawerGroupFromFolder(folder)
-                    } else {
-                        pruneFolder(folder)
-                    }
-                    saveAllItems()
-                    closeFolderOverlay()
-                    renderDesktop()
-                    if (folder.isFolder && folder.folderMembers.isNotEmpty()) openFolder(folder)
-                }
-                3 -> openAppInfo(app)
-                4 -> uninstallApp(app)
+        dismissStackMenu()
+        iconLongPressActive = true
+        val density = resources.displayMetrics.density
+        val isDrawerGroup = folder.id.startsWith("drawer_group_")
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((4 * density).toInt(), (6 * density).toInt(), (4 * density).toInt(), (6 * density).toInt())
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 14f * density
+                setColor(0xF0222224.toInt())
+                setStroke((1 * density).toInt(), 0x33FFFFFF)
             }
-            true
+            elevation = 28f * density
         }
-        popup.setOnDismissListener {
-            if (draggingApp == null) {
+        // Smart / drawer groups: only 3 actions (no "Desagrupar" — use drag for that)
+        menuIconRow(panel, R.drawable.icon_delete, "Quitar de la carpeta") {
+            resetElevation(anchor)
+            folder.folderMembers.removeAll {
+                it.packageName == app.packageName && it.activityName == app.activityName
+            }
+            if (isDrawerGroup) {
+                // Persist removal + exclude from smart auto-refill so the app stays loose in drawer
+                try {
+                    drawerGroupStore.addSmartExclusion(app.packageName, app.activityName)
+                } catch (_: Exception) {}
+                syncDrawerGroupFromFolder(folder)
+                closeFolderOverlay()
+                submitDrawerApps(allApps)
+                Toast.makeText(this, "Quitada del grupo: ${app.label}", Toast.LENGTH_SHORT).show()
+            } else {
+                pruneFolder(folder)
+                saveAllItems()
+                closeFolderOverlay()
+                renderDesktop()
+                if (folder.isFolder && folder.folderMembers.size > 1) openFolder(folder)
+            }
+        }
+        if (!isDrawerGroup) {
+            menuIconRow(panel, R.drawable.icon_ungroup, "Desagrupar (al escritorio)") {
                 resetElevation(anchor)
-                iconLongPressActive = false
+                folder.folderMembers.removeAll {
+                    it.packageName == app.packageName && it.activityName == app.activityName
+                }
+                val free = findFirstFreeCell()
+                if (free != null) {
+                    homeItems.add(
+                        HomeItem(
+                            id = UUID.randomUUID().toString(),
+                            packageName = app.packageName,
+                            activityName = app.activityName,
+                            label = app.label,
+                            screen = currentPage,
+                            cellX = free.x,
+                            cellY = free.y
+                        )
+                    )
+                }
+                pruneFolder(folder)
+                saveAllItems()
+                closeFolderOverlay()
+                renderDesktop()
+                if (folder.isFolder && folder.folderMembers.isNotEmpty()) openFolder(folder)
             }
-            if (currentPopup == popup) currentPopup = null
         }
-        currentPopup = popup
-        popup.show()
+        menuIconRow(panel, R.drawable.icon_hide, "Ocultar") {
+            resetElevation(anchor)
+            hideAppEverywhere(app)
+        }
+        menuIconRow(panel, R.drawable.icon_info, "Info de la app") {
+            resetElevation(anchor)
+            openAppInfo(app)
+        }
+        menuIconRow(panel, R.drawable.icon_uninstall, "Desinstalar") {
+            resetElevation(anchor)
+            uninstallApp(app)
+        }
+        showFloatingMenuNear(panel, anchor)
+    }
+
+    /**
+     * Hide an app system-wide in the launcher: drawer, every drawer group/smart folder,
+     * and every desktop folder. Matches "as if it didn't exist".
+     */
+    private fun hideAppEverywhere(app: AppInfo) {
+        try {
+            prefs.setHidden(app.packageName, true)
+        } catch (_: Exception) {}
+        // Strip from all drawer groups
+        try {
+            val groups = drawerGroupStore.load()
+            var changed = false
+            for (g in groups) {
+                val before = g.members.size
+                g.members.removeAll {
+                    it.packageName == app.packageName // hide whole package
+                }
+                if (g.members.size != before) changed = true
+            }
+            if (changed) drawerGroupStore.save(groups)
+            try {
+                drawerGroupStore.addSmartExclusion(app.packageName, app.activityName)
+            } catch (_: Exception) {}
+        } catch (_: Exception) {}
+        // Strip from desktop folders and remove loose desktop icons of this package
+        try {
+            val toRemove = mutableListOf<String>()
+            for (item in homeItems) {
+                if (item.isFolder) {
+                    item.folderMembers.removeAll { it.packageName == app.packageName }
+                } else if (item.packageName == app.packageName && !item.isClockWidget && !item.isGifWidget) {
+                    toRemove += item.id
+                }
+            }
+            homeItems.removeAll { it.id in toRemove }
+            // Drop empty folders
+            homeItems.filter { it.isFolder }.toList().forEach { pruneFolder(it) }
+            saveAllItems()
+            desktopNeedsFullRender = true
+            renderDesktop()
+        } catch (_: Exception) {}
+        closeFolderOverlay()
+        submitDrawerApps(allApps)
+        Toast.makeText(this, "Oculta: ${app.label}", Toast.LENGTH_SHORT).show()
     }
 
     private fun showDrawerAppOptions(app: AppInfo, anchor: View) {
         dismissCurrentPopup()
-        val popup = PopupMenu(this, anchor, Gravity.END)
-        popup.menu.add(0, 1, 0, "Ocultar")
-        popup.menu.add(0, 2, 1, "Info de la app")
-        popup.menu.add(0, 3, 2, "Desinstalar")
-        popup.setOnMenuItemClickListener { menuItem ->
-            when (menuItem.itemId) {
-                1 -> {
-                    prefs.setHidden(app.packageName, true)
-                    submitDrawerApps(allApps)
-                    Toast.makeText(this, "Oculta: ${app.label}", Toast.LENGTH_SHORT).show()
-                }
-                2 -> openAppInfo(app)
-                3 -> uninstallApp(app)
+        dismissStackMenu()
+        iconLongPressActive = true
+        val density = resources.displayMetrics.density
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((4 * density).toInt(), (6 * density).toInt(), (4 * density).toInt(), (6 * density).toInt())
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 14f * density
+                setColor(0xF0222224.toInt())
+                setStroke((1 * density).toInt(), 0x33FFFFFF)
             }
+            elevation = 28f * density
+        }
+        menuIconRow(panel, R.drawable.icon_add_to_folder, "Agregar a carpeta") {
+            showAddAppToFoldersDialog(app)
             anchor.animate().scaleX(1f).scaleY(1f).translationZ(0f).setDuration(100).start()
-            true
         }
-        popup.setOnDismissListener {
-            if (draggingApp == null) {
-                anchor.animate().scaleX(1f).scaleY(1f).translationZ(0f).setDuration(100).start()
+        menuIconRow(panel, R.drawable.icon_hide, "Ocultar") {
+            hideAppEverywhere(app)
+            anchor.animate().scaleX(1f).scaleY(1f).translationZ(0f).setDuration(100).start()
+        }
+        menuIconRow(panel, R.drawable.icon_info, "Info de la app") {
+            openAppInfo(app)
+            anchor.animate().scaleX(1f).scaleY(1f).translationZ(0f).setDuration(100).start()
+        }
+        menuIconRow(panel, R.drawable.icon_uninstall, "Desinstalar") {
+            uninstallApp(app)
+            anchor.animate().scaleX(1f).scaleY(1f).translationZ(0f).setDuration(100).start()
+        }
+        showFloatingMenuNear(panel, anchor)
+    }
+
+    /**
+     * Multi-checkbox list of drawer groups (+ desktop folders) so a loose drawer app
+     * can be copied into one or more folders without opening them.
+     */
+    private fun showAddAppToFoldersDialog(app: AppInfo) {
+        val density = resources.displayMetrics.density
+        val groups = try {
+            drawerGroupStore.load().filter { it.enabled }.sortedBy { it.name.lowercase() }
+        } catch (_: Exception) { emptyList() }
+        val deskFolders = homeItems.filter { it.isFolder && !it.id.startsWith("drawer_group_") }
+            .sortedBy { it.folderName.lowercase() }
+        if (groups.isEmpty() && deskFolders.isEmpty()) {
+            Toast.makeText(this, "No hay carpetas disponibles", Toast.LENGTH_SHORT).show()
+            return
+        }
+        data class Entry(val key: String, val title: String, val isSmart: Boolean, val kind: String)
+        val entries = mutableListOf<Entry>()
+        for (g in groups) {
+            entries += Entry("g:" + g.id, g.name.removePrefix("✦ ").trim(), g.isSmart, "group")
+        }
+        for (f in deskFolders) {
+            entries += Entry("d:" + f.id, f.folderName.ifBlank { "Carpeta" }, false, "desk")
+        }
+        val appKey = "${app.packageName}/${app.activityName}"
+        val checked = BooleanArray(entries.size) { i ->
+            val e = entries[i]
+            when (e.kind) {
+                "group" -> {
+                    val gid = e.key.removePrefix("g:")
+                    groups.find { it.id == gid }?.members?.any {
+                        it.packageName == app.packageName && it.activityName == app.activityName
+                    } == true
+                }
+                else -> {
+                    val fid = e.key.removePrefix("d:")
+                    deskFolders.find { it.id == fid }?.folderMembers?.any {
+                        it.packageName == app.packageName && it.activityName == app.activityName
+                    } == true
+                }
             }
-            if (currentPopup == popup) currentPopup = null
         }
-        currentPopup = popup
-        popup.show()
+        val scroll = android.widget.ScrollView(this).apply {
+            setBackgroundColor(0xFF1A1A1A.toInt())
+        }
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((12 * density).toInt(), (8 * density).toInt(), (12 * density).toInt(), (8 * density).toInt())
+        }
+        scroll.addView(list)
+        val pad = (10 * density).toInt()
+        entries.forEachIndexed { i, e ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(pad, pad, pad, pad)
+                isClickable = true
+                isFocusable = true
+            }
+            row.addView(TextView(this).apply {
+                text = if (e.isSmart) e.title else e.title
+                setTextColor(if (e.isSmart) 0xFF69F0AE.toInt() else 0xFFFFFFFF.toInt())
+                textSize = 15f
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            val cb = android.widget.CheckBox(this).apply {
+                isChecked = checked[i]
+                setOnCheckedChangeListener { _, isChk -> checked[i] = isChk }
+            }
+            row.addView(cb)
+            row.setOnClickListener { cb.isChecked = !cb.isChecked }
+            list.addView(row)
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Agregar a carpeta")
+            .setView(scroll)
+            .setPositiveButton("Guardar") { d, _ ->
+                try {
+                    val loaded = drawerGroupStore.load().toMutableList()
+                    for (i in entries.indices) {
+                        val e = entries[i]
+                        val want = checked[i]
+                        if (e.kind == "group") {
+                            val gid = e.key.removePrefix("g:")
+                            val g = loaded.find { it.id == gid } ?: continue
+                            val has = g.members.any {
+                                it.packageName == app.packageName && it.activityName == app.activityName
+                            }
+                            if (want && !has) {
+                                g.members.add(FolderMember(app.packageName, app.activityName, app.label))
+                                try { drawerGroupStore.removeSmartExclusion(app.packageName, app.activityName) } catch (_: Exception) {}
+                            } else if (!want && has) {
+                                g.members.removeAll {
+                                    it.packageName == app.packageName && it.activityName == app.activityName
+                                }
+                                try { drawerGroupStore.addSmartExclusion(app.packageName, app.activityName) } catch (_: Exception) {}
+                            }
+                        } else {
+                            val fid = e.key.removePrefix("d:")
+                            val folder = homeItems.find { it.id == fid } ?: continue
+                            val has = folder.folderMembers.any {
+                                it.packageName == app.packageName && it.activityName == app.activityName
+                            }
+                            if (want && !has) {
+                                folder.folderMembers.add(FolderMember(app.packageName, app.activityName, app.label))
+                            } else if (!want && has) {
+                                folder.folderMembers.removeAll {
+                                    it.packageName == app.packageName && it.activityName == app.activityName
+                                }
+                                pruneFolder(folder)
+                            }
+                        }
+                    }
+                    drawerGroupStore.save(loaded)
+                    saveAllItems()
+                    submitDrawerApps(allApps)
+                    desktopNeedsFullRender = true
+                    renderDesktop()
+                    Toast.makeText(this, "Carpetas actualizadas", Toast.LENGTH_SHORT).show()
+                } catch (ex: Exception) {
+                    FileLogger.e("Folders", "add to folder failed", ex)
+                }
+                d.dismiss()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
     }
 
     private fun removeFromHomeWithUndo(item: HomeItem) {

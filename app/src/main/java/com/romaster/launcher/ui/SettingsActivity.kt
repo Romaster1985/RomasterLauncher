@@ -258,6 +258,13 @@ class SettingsActivity : AppCompatActivity() {
         val pack = iconPackManager.getCurrentPackPackage()
         row("Pack de iconos", if (pack.isNullOrBlank()) "Por defecto" else pack) { showIconPackPicker() }
         row("Animaciones de íconos", iconClickAnimLabel(prefs.iconClickAnim)) { showIconClickAnimPicker() }
+        row(
+            "Distintivos de no leídos",
+            if (prefs.badgesEnabled) "Activados · ${if (prefs.badgeStyle == "dots") "Puntos" else "Números"}"
+            else "Desactivados"
+        ) {
+            startActivity(Intent(this, UnreadBadgesActivity::class.java))
+        }
 
         section("Sistema")
         row("Launcher predeterminado", "Abrir configuración del sistema") { openDefaultLauncherSettings() }

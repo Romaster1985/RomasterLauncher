@@ -46,7 +46,12 @@ class AppIconAdapter(
     sealed class Row {
         data class App(val app: AppInfo) : Row()
         data class Header(val letter: String) : Row()
-        data class Group(val id: String, val name: String, val icon: android.graphics.drawable.Drawable?) : Row()
+        data class Group(
+            val id: String,
+            val name: String,
+            val icon: android.graphics.drawable.Drawable?,
+            val isSmart: Boolean = false
+        ) : Row()
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -211,7 +216,12 @@ class AppIconAdapter(
             cancelPending()
             resetVisual()
             iconImage.setImageDrawable(group.icon)
-            iconLabel.text = group.name
+            // Smart folders: plain name, green label (no diamond)
+            iconLabel.text = group.name.removePrefix("✦ ").trim()
+            iconLabel.setTextColor(
+                if (group.isSmart) 0xFF69F0AE.toInt()
+                else itemView.context.getColor(R.color.romaster_text_primary)
+            )
             applyIconSize()
             itemView.setOnClickListener(null)
             itemView.setOnLongClickListener(null)
@@ -306,8 +316,18 @@ class AppIconAdapter(
             val scaled = try {
                 cache?.getScaled(baseKey, app.icon, size)
             } catch (_: Exception) { null }
-            iconImage.setImageDrawable(scaled ?: app.icon)
+            val baseIcon = scaled ?: app.icon
+            val badgeCount = try {
+                val p = com.romaster.launcher.data.LauncherPrefs(itemView.context)
+                if (p.badgesEnabled) com.romaster.launcher.data.BadgeStore.get(app.packageName) else 0
+            } catch (_: Exception) { 0 }
+            iconImage.setImageDrawable(
+                if (badgeCount > 0 && baseIcon != null) {
+                    BadgeDrawable(baseIcon.mutate(), badgeCount, com.romaster.launcher.data.LauncherPrefs(itemView.context))
+                } else baseIcon
+            )
             iconLabel.text = app.label
+            iconLabel.setTextColor(itemView.context.getColor(R.color.romaster_text_primary))
             applyIconSize()
 
             itemView.setOnTouchListener { v, event ->

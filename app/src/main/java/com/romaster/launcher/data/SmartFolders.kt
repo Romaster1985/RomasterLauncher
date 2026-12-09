@@ -142,7 +142,8 @@ object SmartFolders {
             return filtered
         }
 
-        val hiddenKeys = emptySet<String>() // caller already filtered hidden if desired
+        // User-removed apps must stay out of smart auto-fill
+        val excluded = store.loadSmartExclusions()
         val byCat = categories.associateBy { it.id }
         val existingSmart = groups.filter { it.isSmart }.associateBy { it.smartCategory!! }
 
@@ -153,16 +154,15 @@ object SmartFolders {
 
         for (cat in categories) {
             val matching = apps.filter {
-                categoryFor(it.packageName, it.label) == cat.id &&
-                    "${it.packageName}/${it.activityName}" !in hiddenKeys
+                val key = "${it.packageName}/${it.activityName}"
+                categoryFor(it.packageName, it.label) == cat.id && key !in excluded
             }
             val existing = existingSmart[cat.id]
             if (existing != null) {
-                // Add only apps that match category and aren't in any group yet
+                // Add only apps that match category, aren't excluded, and aren't in any group yet
                 for (app in matching) {
                     val key = "${app.packageName}/${app.activityName}"
                     if (key in alreadyGrouped) continue
-                    // Only auto-add if not already in this group
                     if (existing.members.none { it.packageName == app.packageName && it.activityName == app.activityName }) {
                         existing.members.add(FolderMember(app.packageName, app.activityName, app.label))
                         alreadyGrouped += key

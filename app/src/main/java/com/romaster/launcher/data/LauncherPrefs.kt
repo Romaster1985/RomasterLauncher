@@ -363,4 +363,45 @@ class LauncherPrefs(context: Context) {
         // Always force HomeActivity to pick up restored layout/settings
         pendingHomeReload = true
     }
+
+    // ── Unread notification badges (Nova-style "Distintivos de no leídos") ──
+
+    var badgesEnabled: Boolean
+        get() = prefs.getBoolean("badges_enabled", false)
+        set(value) { prefs.edit().putBoolean("badges_enabled", value).apply() }
+
+    /** dots | numeric */
+    var badgeStyle: String
+        get() = prefs.getString("badge_style", "numeric") ?: "numeric"
+        set(value) { prefs.edit().putString("badge_style", value).apply() }
+
+    /** large | medium | small */
+    var badgeSize: String
+        get() = prefs.getString("badge_size", "small") ?: "small"
+        set(value) { prefs.edit().putString("badge_size", value).apply() }
+
+    /** 0=top-left 1=top-right 2=bottom-left 3=bottom-right */
+    var badgePosition: Int
+        get() = prefs.getInt("badge_position", 1)
+        set(value) { prefs.edit().putInt("badge_position", value).apply() }
+
+    var badgeCornerRadius: Int
+        get() = prefs.getInt("badge_corner_radius", 50)
+        set(value) { prefs.edit().putInt("badge_corner_radius", value.coerceIn(0, 50)).apply() }
+
+    var badgeStroke: Boolean
+        get() = prefs.getBoolean("badge_stroke", true)
+        set(value) { prefs.edit().putBoolean("badge_stroke", value).apply() }
+
+    var badgeColor: Int
+        get() = prefs.getInt("badge_color", 0xFFE53935.toInt())
+        set(value) { prefs.edit().putInt("badge_color", value).apply() }
+
+    var badgeTextColor: Int
+        get() = prefs.getInt("badge_text_color", 0xFFFFFFFF.toInt())
+        set(value) { prefs.edit().putInt("badge_text_color", value).apply() }
+
+    var badgeStrokeColor: Int
+        get() = prefs.getInt("badge_stroke_color", 0xFFFFFFFF.toInt())
+        set(value) { prefs.edit().putInt("badge_stroke_color", value).apply() }
 }

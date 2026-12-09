@@ -11,8 +11,8 @@ android {
         applicationId = "com.romaster.launcher"
         minSdk = 26
         targetSdk = 35
-        versionCode = 204
-        versionName = "1.9.204"
+        versionCode = 210
+        versionName = "1.9.210"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
