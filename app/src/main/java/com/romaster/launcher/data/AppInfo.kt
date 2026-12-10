@@ -1,3 +1,19 @@
+/*
+ * Copyright 2025-2026 Román Ignacio Romero (Romaster)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 package com.romaster.launcher.data
 
 import android.graphics.drawable.Drawable
@@ -73,6 +89,39 @@ data class HomeItem(
     var isGifWidget: Boolean = false,
     /** True when this is the built-in futuristic clock/date widget */
     var isClockWidget: Boolean = false,
+    /** True when this is the modular formula-based text widget (KWGT-style $df$ etc.) */
+    var isModularWidget: Boolean = false,
+    /**
+     * True when this is an assembled group of modular + IMG/GIF members that moves,
+     * resizes and layers as a single widget. Member layout lives in [assemblyJson].
+     */
+    var isAssembledWidget: Boolean = false,
+    /**
+     * JSON: { "designW", "designH", "members": [ AssembledModuleStore.Member... ] }
+     * Member coordinates are relative to the design-size top-left; resize scales
+     * from the geometric center of the assembly.
+     */
+    var assemblyJson: String = "",
+    /** Formula text, e.g. `$df(hh:mm)$` or multi-line with several `$df(...)$` blocks */
+    var modularFormula: String = "\$df(hh:mm)\$",
+    /** Absolute path to a custom TTF/OTF font, or blank for system default */
+    var modularFontPath: String = "",
+    /** Primary text color (C1) */
+    var modularColor1: Int = 0xFFFFFFFF.toInt(),
+    /** Secondary color for gradient (C2) */
+    var modularColor2: Int = 0xFF00E5FF.toInt(),
+    /** true = gradient C1→C2 (Fundido), false = solid C1 (Normal) */
+    var modularGradient: Boolean = false,
+    /** Text size in sp (slider 8..200). May overflow widget bounds (clipped). */
+    var modularTextSizeSp: Float = 28f,
+    /** Blend strength 0..1: 0 = hard split C1|C2, 1 = full soft gradient. */
+    var modularBlendStrength: Float = 1f,
+    /** Blend transition center 0..1 (0.5 = middle of widget). */
+    var modularBlendCenter: Float = 0.5f,
+    /** true = vertical gradient, false = horizontal. */
+    var modularGradientVertical: Boolean = true,
+    /** android.view.Gravity flags for text alignment (9-point). */
+    var modularAlign: Int = android.view.Gravity.CENTER,
     /** True when this is a placeable App Drawer shortcut (Nova-style). */
     var isDrawerShortcut: Boolean = false,
     /** Custom icon for drawer shortcut: "" = default, "asset:name.png", or absolute file path. */
@@ -118,7 +167,8 @@ data class HomeItem(
     var aboveIcons: Boolean = true
 ) {
     /** Convenience: this item occupies widget space (single widget, stack, or GIF). */
-    val isAnyWidget: Boolean get() = isWidget || isWidgetStack || isGifWidget || isClockWidget
+    val isAnyWidget: Boolean
+        get() = isWidget || isWidgetStack || isGifWidget || isClockWidget || isModularWidget || isAssembledWidget
 }
 
 /**

@@ -1,3 +1,19 @@
+/*
+ * Copyright 2025-2026 Román Ignacio Romero (Romaster)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 package com.romaster.launcher.data
 
 import android.content.Context
@@ -32,6 +48,19 @@ class HomeLayoutRepository(context: Context) {
                 put("stackTransition", item.stackTransition)
                 put("isGifWidget", item.isGifWidget)
                 put("isClockWidget", item.isClockWidget)
+                put("isModularWidget", item.isModularWidget)
+                put("isAssembledWidget", item.isAssembledWidget)
+                put("assemblyJson", item.assemblyJson)
+                put("modularFormula", item.modularFormula)
+                put("modularFontPath", item.modularFontPath)
+                put("modularColor1", item.modularColor1)
+                put("modularColor2", item.modularColor2)
+                put("modularGradient", item.modularGradient)
+                put("modularTextSizeSp", item.modularTextSizeSp.toDouble())
+                put("modularBlendStrength", item.modularBlendStrength.toDouble())
+                put("modularBlendCenter", item.modularBlendCenter.toDouble())
+                put("modularGradientVertical", item.modularGradientVertical)
+                put("modularAlign", item.modularAlign)
                 put("isDrawerShortcut", item.isDrawerShortcut)
                 put("drawerIconPath", item.drawerIconPath)
                 put("drawerClickAnim", item.drawerClickAnim)
@@ -133,6 +162,21 @@ class HomeLayoutRepository(context: Context) {
                         stackTransition = obj.optString("stackTransition", "simple"),
                         isGifWidget = obj.optBoolean("isGifWidget", false),
                         isClockWidget = obj.optBoolean("isClockWidget", false),
+                        isModularWidget = obj.optBoolean("isModularWidget", false),
+                        isAssembledWidget = obj.optBoolean("isAssembledWidget", false),
+                        assemblyJson = obj.optString("assemblyJson", ""),
+                        modularFormula = obj.optString("modularFormula", "\$df(hh:mm)\$"),
+                        modularFontPath = obj.optString("modularFontPath", ""),
+                        modularColor1 = obj.optInt("modularColor1", 0xFFFFFFFF.toInt()),
+                        modularColor2 = obj.optInt("modularColor2", 0xFF00E5FF.toInt()),
+                        modularGradient = obj.optBoolean("modularGradient", false),
+                        modularTextSizeSp = obj.optDouble("modularTextSizeSp", 28.0).toFloat(),
+                        modularBlendStrength = obj.optDouble("modularBlendStrength", 1.0).toFloat()
+                            .coerceIn(0f, 1f),
+                        modularBlendCenter = obj.optDouble("modularBlendCenter", 0.5).toFloat()
+                            .coerceIn(0f, 1f),
+                        modularGradientVertical = obj.optBoolean("modularGradientVertical", true),
+                        modularAlign = obj.optInt("modularAlign", android.view.Gravity.CENTER),
                         isDrawerShortcut = obj.optBoolean("isDrawerShortcut", false),
                         drawerIconPath = obj.optString("drawerIconPath", ""),
                         drawerClickAnim = obj.optString("drawerClickAnim", ""),

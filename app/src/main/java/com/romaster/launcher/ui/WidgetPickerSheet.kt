@@ -1,3 +1,19 @@
+/*
+ * Copyright 2025-2026 Román Ignacio Romero (Romaster)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 package com.romaster.launcher.ui
 
 import android.appwidget.AppWidgetManager
@@ -43,14 +59,24 @@ class WidgetPickerSheet(
     private val onPickGif: (() -> Unit)? = null,
     /** Long-press drag of the GIF widget entry. */
     private val onLongPressDragGif: ((spanX: Int, spanY: Int, event: MotionEvent) -> Unit)? = null,
-    /** Tap to place the futuristic clock widget (4×2). */
+    /** Tap to place the futuristic clock widget (5×2). */
     private val onPickClock: (() -> Unit)? = null,
     /** Long-press drag of the clock widget entry. */
     private val onLongPressDragClock: ((spanX: Int, spanY: Int, event: MotionEvent) -> Unit)? = null,
+    /** Tap to place the modular formula widget (4×2). */
+    private val onPickModular: (() -> Unit)? = null,
+    /** Long-press drag of the modular formula widget. */
+    private val onLongPressDragModular: ((spanX: Int, spanY: Int, event: MotionEvent) -> Unit)? = null,
     /** Tap to place the App Drawer shortcut icon (1×1). */
     private val onPickDrawer: (() -> Unit)? = null,
     /** Long-press drag of the App Drawer shortcut onto desktop/dock. */
-    private val onLongPressDragDrawer: ((spanX: Int, spanY: Int, event: MotionEvent) -> Unit)? = null
+    private val onLongPressDragDrawer: ((spanX: Int, spanY: Int, event: MotionEvent) -> Unit)? = null,
+    /** Tap to place a saved assembled module group. */
+    private val onPickAssembly: ((com.romaster.launcher.data.AssembledModuleStore.Assembly) -> Unit)? = null,
+    /** Long-press-drag an assembly from the picker onto the desktop. */
+    private val onLongPressDragAssembly: ((com.romaster.launcher.data.AssembledModuleStore.Assembly, spanX: Int, spanY: Int, event: MotionEvent) -> Unit)? = null,
+    /** Delete a saved assembly template from the picker context menu. */
+    private val onDeleteAssembly: ((com.romaster.launcher.data.AssembledModuleStore.Assembly) -> Unit)? = null
 ) {
     private data class Entry(
         val info: AppWidgetProviderInfo,
@@ -127,8 +153,20 @@ class WidgetPickerSheet(
             val q = filter.trim().lowercase()
 
             // ── Romaster Widgets (always first, collapsed like other groups) ──
-            if ((onPickStack != null || onPickGif != null || onPickClock != null || onPickDrawer != null) && (q.isEmpty() || q.contains("pila") ||
-                    q.contains("stack") || q.contains("romaster") || q.contains("gif") || q.contains("caj") || q.contains("drawer") || q.contains("apps")))
+            val assemblies = if (onPickAssembly != null) {
+                try {
+                    com.romaster.launcher.data.AssembledModuleStore.list(context)
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            } else emptyList()
+            val showAssemblies = onPickAssembly != null && assemblies.isNotEmpty() && (
+                q.isEmpty() || q.contains("romaster") || q.contains("ensam") || q.contains("modul") ||
+                    assemblies.any { it.name.lowercase().contains(q) }
+                )
+            if ((onPickStack != null || onPickGif != null || onPickClock != null || onPickModular != null || onPickDrawer != null || showAssemblies) && (q.isEmpty() || q.contains("pila") ||
+                    q.contains("stack") || q.contains("romaster") || q.contains("gif") || q.contains("caj") || q.contains("drawer") || q.contains("apps") ||
+                    q.contains("reloj") || q.contains("modular") || q.contains("clock") || q.contains("hora") || q.contains("ensam") || showAssemblies))
             {
                 var romExpanded = q.isNotEmpty()
                 var romCount = 0
@@ -136,6 +174,8 @@ class WidgetPickerSheet(
                 if (onPickGif != null || onLongPressDragGif != null) romCount++
                 if (onPickDrawer != null || onLongPressDragDrawer != null) romCount++
                 if (onPickClock != null || onLongPressDragClock != null) romCount++
+                if (onPickModular != null || onLongPressDragModular != null) romCount++
+                if (showAssemblies) romCount += assemblies.size
                 val romHeader = makeRomasterHeader(density, romExpanded, romCount)
                 val romBody = LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
@@ -175,17 +215,61 @@ class WidgetPickerSheet(
                     }
                 }
                 romBody.addView(romRow)
-                // Clock on its own full-width row so the 5×2 preview reads as a real widget
-                if (onPickClock != null || onLongPressDragClock != null) {
-                    if (q.isEmpty() || q.contains("reloj") || q.contains("clock") || q.contains("hora") || q.contains("romaster")) {
-                        val clock = makeClockEntry(density)
-                        clock.layoutParams = LinearLayout.LayoutParams(
+                // Clock + Modular side by side (5×2 cards)
+                val hasClock = onPickClock != null || onLongPressDragClock != null
+                val hasModular = onPickModular != null || onLongPressDragModular != null
+                val showClock = hasClock && (q.isEmpty() || q.contains("reloj") || q.contains("clock") || q.contains("hora") || q.contains("romaster"))
+                val showModular = hasModular && (q.isEmpty() || q.contains("modular") || q.contains("formula") || q.contains("reloj") || q.contains("romaster") || q.contains("módulo") || q.contains("modulo"))
+                if (showClock || showModular) {
+                    val clockRow = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        layoutParams = LinearLayout.LayoutParams(
                             LinearLayout.LayoutParams.MATCH_PARENT,
                             LinearLayout.LayoutParams.WRAP_CONTENT
-                        ).apply {
-                            topMargin = (10 * density).toInt()
+                        ).apply { topMargin = (10 * density).toInt() }
+                    }
+                    if (showClock) {
+                        val clock = makeClockEntry(density)
+                        clock.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            if (showModular) marginEnd = (6 * density).toInt()
                         }
-                        romBody.addView(clock)
+                        clockRow.addView(clock)
+                    }
+                    if (showModular) {
+                        val modular = makeModularEntry(density)
+                        modular.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            if (showClock) marginStart = (6 * density).toInt()
+                        }
+                        clockRow.addView(modular)
+                    }
+                    romBody.addView(clockRow)
+                }
+                // Saved assembled module groups
+                if (showAssemblies) {
+                    var asmRow: LinearLayout? = null
+                    var inRow = 0
+                    for (asm in assemblies) {
+                        if (q.isNotEmpty() && !asm.name.lowercase().contains(q) &&
+                            !q.contains("ensam") && !q.contains("romaster") && !q.contains("modul")
+                        ) continue
+                        if (asmRow == null || inRow >= 2) {
+                            asmRow = LinearLayout(context).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                layoutParams = LinearLayout.LayoutParams(
+                                    LinearLayout.LayoutParams.MATCH_PARENT,
+                                    LinearLayout.LayoutParams.WRAP_CONTENT
+                                ).apply { topMargin = (10 * density).toInt() }
+                            }
+                            romBody.addView(asmRow)
+                            inRow = 0
+                        }
+                        val entry = makeAssemblyEntry(asm, density)
+                        entry.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            if (inRow == 0) marginEnd = (6 * density).toInt()
+                            else marginStart = (6 * density).toInt()
+                        }
+                        asmRow.addView(entry)
+                        inRow++
                     }
                 }
                 romHeader.setOnClickListener {
@@ -481,6 +565,291 @@ class WidgetPickerSheet(
             onLongPressDragClock?.invoke(sx, sy, ev)
         }
         return root
+    }
+
+    private fun makeModularEntry(density: Float): View {
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding((10 * density).toInt(), (10 * density).toInt(), (10 * density).toInt(), (10 * density).toInt())
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 16f * density
+                setColor(0xFF0A1628.toInt())
+                setStroke((1 * density).toInt(), 0x3340C4FF)
+            }
+        }
+        val previewH = when {
+            cellHeightPx > 0 -> (cellHeightPx * 2 * 0.85f).toInt().coerceIn((72 * density).toInt(), (140 * density).toInt())
+            else -> (100 * density).toInt()
+        }
+        val formula = "\$df(hh:mm)\$"
+        val evaluated = try {
+            com.romaster.launcher.formula.FormulaEngine.evaluate(formula, context)
+        } catch (_: Exception) {
+            "--:--"
+        }
+        val preview = FrameLayout(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                previewH
+            )
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 14f * density
+                orientation = android.graphics.drawable.GradientDrawable.Orientation.TL_BR
+                setColors(intArrayOf(0xFF0B1C2E.toInt(), 0xFF12324A.toInt()))
+            }
+            addView(ImageView(context).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    (52 * density).toInt(),
+                    (52 * density).toInt(),
+                    Gravity.CENTER
+                ).apply { bottomMargin = (10 * density).toInt() }
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setImageResource(com.romaster.launcher.R.drawable.ic_modular_widget)
+            })
+            // Superimposed formula + live result, e.g. $df(hh:mm)$: 22:47
+            addView(TextView(context).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                )
+                text = "$formula: $evaluated"
+                textSize = 10f
+                setTextColor(0xFF90CAF9.toInt())
+                gravity = Gravity.CENTER
+                setPadding(0, 0, 0, (6 * density).toInt())
+                maxLines = 1
+                setShadowLayer(6f, 0f, 0f, 0xCC000000.toInt())
+            })
+        }
+        root.addView(preview)
+        root.addView(TextView(context).apply {
+            text = "Widget modular"
+            setTextColor(0xFFE0E0E0.toInt())
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setPadding(0, (8 * density).toInt(), 0, 0)
+        })
+        root.addView(TextView(context).apply {
+            text = "4 × 2"
+            setTextColor(0xFF888888.toInt())
+            textSize = 11f
+            gravity = Gravity.CENTER
+        })
+        root.setOnClickListener { onPickModular?.invoke() }
+        attachLongPressDrag(root, 4, 2) { sx, sy, ev ->
+            onLongPressDragModular?.invoke(sx, sy, ev)
+        }
+        return root
+    }
+
+    private fun makeAssemblyEntry(
+        asm: com.romaster.launcher.data.AssembledModuleStore.Assembly,
+        density: Float
+    ): View {
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding((8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt())
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 16f * density
+                setColor(0xFF121212.toInt())
+                setStroke((1 * density).toInt(), 0x3340C4FF)
+            }
+        }
+        // Larger preview: prefer aspect ratio of the assembly, fill the card
+        val aspect = if (asm.totalH > 0) asm.totalW.toFloat() / asm.totalH.toFloat() else 1.6f
+        val previewH = when {
+            cellHeightPx > 0 -> (cellHeightPx * 2.4f).toInt().coerceIn((110 * density).toInt(), (180 * density).toInt())
+            else -> (140 * density).toInt()
+        }
+        val preview = ImageView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                previewH
+            )
+            // Show the full composite content as large as possible inside the card
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            adjustViewBounds = true
+            setBackgroundColor(0xFF000000.toInt())
+            try {
+                val f = java.io.File(asm.previewPath)
+                if (f.exists()) {
+                    val bmp = android.graphics.BitmapFactory.decodeFile(f.absolutePath)
+                    if (bmp != null) setImageBitmap(bmp)
+                }
+            } catch (_: Exception) {}
+        }
+        root.addView(preview)
+        root.addView(TextView(context).apply {
+            text = asm.name
+            setTextColor(0xFFE0E0E0.toInt())
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setPadding(0, (8 * density).toInt(), 0, 0)
+            maxLines = 2
+        })
+        val cw = cellWidthPx.coerceAtLeast(1)
+        val ch = cellHeightPx.coerceAtLeast(1)
+        val sx = ((asm.totalW + cw - 1) / cw).coerceAtLeast(1)
+        val sy = ((asm.totalH + ch - 1) / ch).coerceAtLeast(1)
+        root.addView(TextView(context).apply {
+            text = "$sx × $sy · ensamble"
+            setTextColor(0xFF888888.toInt())
+            textSize = 11f
+            gravity = Gravity.CENTER
+        })
+        root.setOnClickListener { onPickAssembly?.invoke(asm) }
+        // Long-press: move → drag to desktop; release without move → Eliminar menu
+        attachAssemblyLongPress(root, asm, sx, sy)
+        return root
+    }
+
+    private fun attachAssemblyLongPress(
+        root: View,
+        asm: com.romaster.launcher.data.AssembledModuleStore.Assembly,
+        spanX: Int,
+        spanY: Int
+    ) {
+        val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+        val longTimeout = ViewConfiguration.getLongPressTimeout().toLong()
+        var downX = 0f
+        var downY = 0f
+        var armed = false
+        var started = false
+        val arm = Runnable {
+            armed = true
+            try {
+                root.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+            } catch (_: Exception) {}
+            root.animate().scaleX(1.05f).scaleY(1.05f).setDuration(80).start()
+        }
+        root.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.rawX
+                    downY = ev.rawY
+                    armed = false
+                    started = false
+                    v.postDelayed(arm, longTimeout)
+                    false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dist = hypot((ev.rawX - downX).toDouble(), (ev.rawY - downY).toDouble()).toFloat()
+                    if (!armed && dist > touchSlop) {
+                        v.removeCallbacks(arm)
+                    }
+                    if (armed && !started && dist > touchSlop) {
+                        started = true
+                        v.removeCallbacks(arm)
+                        onLongPressDragAssembly?.invoke(asm, spanX, spanY, ev)
+                        return@setOnTouchListener true
+                    }
+                    started
+                }
+                MotionEvent.ACTION_UP -> {
+                    v.removeCallbacks(arm)
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(80).start()
+                    if (armed && !started) {
+                        // Long-press without drag → context menu with Eliminar
+                        showAssemblyContextMenu(v, asm)
+                        true
+                    } else {
+                        started
+                    }
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    v.removeCallbacks(arm)
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(80).start()
+                    started
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun showAssemblyContextMenu(
+        anchor: View,
+        asm: com.romaster.launcher.data.AssembledModuleStore.Assembly
+    ) {
+        if (onDeleteAssembly == null) return
+        val density = context.resources.displayMetrics.density
+        // Custom floating panel (same style as desktop menus) — avoids PopupMenu
+        // forceShowIcon truncation / broken icon layout.
+        val panel = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(
+                (14 * density).toInt(), (12 * density).toInt(),
+                (18 * density).toInt(), (12 * density).toInt()
+            )
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 14f * density
+                setColor(0xF01A1A1A.toInt())
+                setStroke((1 * density).toInt(), 0x33FFFFFF)
+            }
+            elevation = 20f * density
+            isClickable = true
+            isFocusable = true
+        }
+        panel.addView(ImageView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                (22 * density).toInt(), (22 * density).toInt()
+            ).apply { marginEnd = (12 * density).toInt() }
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            try {
+                setImageResource(com.romaster.launcher.R.drawable.icon_delete)
+            } catch (_: Exception) {
+                try { setImageResource(android.R.drawable.ic_menu_delete) } catch (_: Exception) {}
+            }
+            imageAlpha = 230
+        })
+        panel.addView(TextView(context).apply {
+            text = "Eliminar"
+            setTextColor(0xFFFFFFFF.toInt())
+            textSize = 15f
+            maxLines = 1
+        })
+        val popup = android.widget.PopupWindow(
+            panel,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            true
+        ).apply {
+            isOutsideTouchable = true
+            isFocusable = true
+            elevation = 24f * density
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
+        }
+        panel.setOnClickListener {
+            popup.dismiss()
+            onDeleteAssembly?.invoke(asm)
+        }
+        // Measure, then place near anchor toward free space
+        panel.measure(
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val pw = panel.measuredWidth
+        val ph = panel.measuredHeight
+        val loc = IntArray(2)
+        anchor.getLocationOnScreen(loc)
+        val screenW = context.resources.displayMetrics.widthPixels
+        val screenH = context.resources.displayMetrics.heightPixels
+        var x = loc[0] + (anchor.width - pw) / 2
+        var y = loc[1] + anchor.height - (8 * density).toInt()
+        // Prefer above the card if not enough room below
+        if (y + ph > screenH - (24 * density).toInt()) {
+            y = loc[1] - ph - (8 * density).toInt()
+        }
+        x = x.coerceIn((8 * density).toInt(), (screenW - pw - 8 * density).toInt())
+        y = y.coerceAtLeast((8 * density).toInt())
+        try {
+            popup.showAtLocation(anchor, Gravity.NO_GRAVITY, x, y)
+        } catch (_: Exception) {
+            try { popup.showAsDropDown(anchor, 0, 0) } catch (_: Exception) {}
+        }
     }
 
     private fun makeDrawerEntry(density: Float): View {

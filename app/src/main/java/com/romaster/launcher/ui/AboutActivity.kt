@@ -1,3 +1,19 @@
+/*
+ * Copyright 2025-2026 Román Ignacio Romero (Romaster)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 package com.romaster.launcher.ui
 
 import android.content.Intent
@@ -101,8 +117,9 @@ class AboutActivity : AppCompatActivity() {
         // Short pitch
         content.addView(TextView(this).apply {
             text = "Launcher Android con escritorio multipágina, dock, cajón de apps, " +
-                "packs de iconos, widgets, Pila de Widgets, Gif's Animados, " +
-                "carpetas, transiciones y backup."
+                "packs de iconos, widgets del sistema, Pila de Widgets, " +
+                "widgets modulares con fórmulas y fundido, ensambles, " +
+                "reacciones animadas, GIFs, carpetas, transiciones y backup."
             setTextColor(0xFFFFFFFF.toInt())
             textSize = 15f
             gravity = Gravity.CENTER
@@ -234,9 +251,12 @@ class AboutActivity : AppCompatActivity() {
             "Packs de iconos (Nova / ADW)",
             "Widgets del sistema: colocar, resize y drag",
             "Pila de Widgets con swipe y multi-select",
-            "Gif's Animados con transparencia y Aspect Mode",
+            "Widgets modulares: fórmulas, tipografía y fundido",
+            "Ensamblar / desensamblar módulos e IMG/GIF",
+            "Reacciones animadas (triggers, globals, anims)",
+            "GIFs animados con transparencia y Aspect Mode",
             "Carpetas, transiciones y modo overview",
-            "Backup / restore SAF de layout y ajustes"
+            "Backup / restore y persistencia RWidgets"
         )
         for (f in features) {
             content.addView(TextView(this).apply {
