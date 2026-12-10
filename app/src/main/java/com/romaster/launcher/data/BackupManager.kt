@@ -61,6 +61,29 @@ class BackupManager(
                     addUnique("drawer_icons/$name", f)
                 }
             }
+            fun addFont(path: String) {
+                if (!path.startsWith("/")) return
+                val f = File(path)
+                if (!f.isFile) return
+                val name = f.name.ifBlank { "font_${f.hashCode()}.ttf" }
+                addUnique("modular_fonts/$name", f)
+            }
+            if (item.isModularWidget) addFont(item.modularFontPath)
+            if (item.isAssembledWidget && item.assemblyJson.isNotBlank()) {
+                try {
+                    val root = JSONObject(item.assemblyJson)
+                    val arr = root.optJSONArray("members") ?: JSONArray()
+                    for (i in 0 until arr.length()) {
+                        val m = arr.optJSONObject(i) ?: continue
+                        addFont(m.optString("modularFontPath", ""))
+                        val gp = m.optString("gifPath", "")
+                        if (gp.isNotBlank()) {
+                            val f = File(gp)
+                            if (f.isFile) addUnique("media/${f.name.ifBlank { "${item.id}_$i.img" }}", f)
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
         }
         // User wallpapers (recent picks stored as absolute paths)
         for ((idx, path) in prefs.recentWallpaperPaths.withIndex()) {
@@ -68,6 +91,11 @@ class BackupManager(
             val f = File(path)
             val name = f.name.ifBlank { "wallpaper_$idx.jpg" }
             addUnique("wallpaper/$name", f)
+        }
+        // Assembled modules (previews + embedded GIF media + index)
+        for (f in AssembledModuleStore.mediaFiles(context)) {
+            val name = f.name.ifBlank { "asm_${f.hashCode()}" }
+            addUnique("assembled_modules/$name", f)
         }
         return out
     }
@@ -107,6 +135,12 @@ class BackupManager(
         }
         root.put("settings", settingsObj)
         root.put("iconPack", iconPackManager.getCurrentPackPackage() ?: "")
+        // Assembled modular groups (picker templates)
+        try {
+            root.put("assembledModules", AssembledModuleStore.exportJson(context))
+        } catch (_: Exception) {
+            root.put("assembledModules", JSONArray())
+        }
 
         val items = homeRepo.loadItems()
         val arr = JSONArray()
@@ -132,6 +166,21 @@ class BackupManager(
                 put("stackTransition", item.stackTransition)
                 put("isGifWidget", item.isGifWidget)
                 put("isClockWidget", item.isClockWidget)
+                put("isModularWidget", item.isModularWidget)
+                put("isAssembledWidget", item.isAssembledWidget)
+                put("assemblyJson", item.assemblyJson)
+                put("modularFormula", item.modularFormula)
+                put("modularFontPath", if (relativeMedia && item.modularFontPath.startsWith("/")) {
+                    mediaByAbs[item.modularFontPath] ?: item.modularFontPath
+                } else item.modularFontPath)
+                put("modularColor1", item.modularColor1)
+                put("modularColor2", item.modularColor2)
+                put("modularGradient", item.modularGradient)
+                put("modularTextSizeSp", item.modularTextSizeSp.toDouble())
+                put("modularBlendStrength", item.modularBlendStrength.toDouble())
+                put("modularBlendCenter", item.modularBlendCenter.toDouble())
+                put("modularGradientVertical", item.modularGradientVertical)
+                put("modularAlign", item.modularAlign)
                 put("isDrawerShortcut", item.isDrawerShortcut)
                 put("drawerIconPath", run {
                     val p = item.drawerIconPath
@@ -276,7 +325,9 @@ class BackupManager(
                                 zis.copyTo(baos)
                                 jsonText = baos.toString(Charsets.UTF_8.name())
                             }
-                            name.startsWith("media/") || name.startsWith("wallpaper/") || name.startsWith("drawer_icons/") -> {
+                            name.startsWith("media/") || name.startsWith("wallpaper/") ||
+                                name.startsWith("drawer_icons/") || name.startsWith("modular_fonts/") ||
+                                name.startsWith("assembled_modules/") -> {
                                 val dest = File(tmpDir, name.replace('/', '_'))
                                 FileOutputStream(dest).use { zis.copyTo(it) }
                                 mediaTmp[name] = dest
@@ -307,6 +358,15 @@ class BackupManager(
                 } catch (_: Exception) {
                 }
             }
+        }
+        if (root.has("assembledModules")) {
+            try {
+                AssembledModuleStore.importJson(
+                    context,
+                    root.getJSONArray("assembledModules"),
+                    mediaMap = mediaFiles
+                )
+            } catch (_: Exception) {}
         }
         if (root.has("homeItems")) {
             val arr = root.getJSONArray("homeItems")
@@ -419,6 +479,41 @@ class BackupManager(
                         stackTransition = obj.optString("stackTransition", "simple"),
                         isGifWidget = obj.optBoolean("isGifWidget", false),
                         isClockWidget = obj.optBoolean("isClockWidget", false),
+                        isModularWidget = obj.optBoolean("isModularWidget", false),
+                        isAssembledWidget = obj.optBoolean("isAssembledWidget", false),
+                        assemblyJson = obj.optString("assemblyJson", ""),
+                        modularFormula = obj.optString("modularFormula", "\$df(hh:mm)\$"),
+                        modularFontPath = run {
+                            var fp = obj.optString("modularFontPath", "")
+                            if (fp.isNotBlank()) {
+                                val baseName = fp.substringAfterLast('/')
+                                val src = when {
+                                    mediaFiles.containsKey(fp) -> mediaFiles[fp]
+                                    mediaFiles.containsKey("modular_fonts/$baseName") -> mediaFiles["modular_fonts/$baseName"]
+                                    fp.startsWith("modular_fonts/") -> mediaFiles[fp]
+                                    else -> null
+                                }
+                                if (src != null && src.isFile) {
+                                    val fontsDir = File(context.filesDir, "modular_fonts").apply { if (!exists()) mkdirs() }
+                                    val dest = File(fontsDir, baseName.ifBlank { "font.ttf" })
+                                    try {
+                                        src.copyTo(dest, overwrite = true)
+                                        fp = dest.absolutePath
+                                    } catch (_: Exception) {}
+                                }
+                            }
+                            fp
+                        },
+                        modularColor1 = obj.optInt("modularColor1", 0xFFFFFFFF.toInt()),
+                        modularColor2 = obj.optInt("modularColor2", 0xFF00E5FF.toInt()),
+                        modularGradient = obj.optBoolean("modularGradient", false),
+                        modularTextSizeSp = obj.optDouble("modularTextSizeSp", 28.0).toFloat(),
+                        modularBlendStrength = obj.optDouble("modularBlendStrength", 1.0).toFloat()
+                            .coerceIn(0f, 1f),
+                        modularBlendCenter = obj.optDouble("modularBlendCenter", 0.5).toFloat()
+                            .coerceIn(0f, 1f),
+                        modularGradientVertical = obj.optBoolean("modularGradientVertical", true),
+                        modularAlign = obj.optInt("modularAlign", android.view.Gravity.CENTER),
                         isDrawerShortcut = obj.optBoolean("isDrawerShortcut", false),
                         drawerIconPath = drawerIconPath,
                         drawerClickAnim = obj.optString("drawerClickAnim", ""),

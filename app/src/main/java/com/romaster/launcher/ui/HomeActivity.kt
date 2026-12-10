@@ -62,7 +62,9 @@ import com.romaster.launcher.data.BuiltInWallpapers
 import com.romaster.launcher.data.DefaultHomeLayout
 import com.romaster.launcher.data.SmartFolders
 import com.romaster.launcher.data.DrawerGroupStore
+import com.romaster.launcher.data.AssembledModuleStore
 import com.romaster.launcher.databinding.ActivityHomeBinding
+import com.romaster.launcher.formula.FormulaEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -88,8 +90,10 @@ class HomeActivity : AppCompatActivity() {
     private var pendingDragWidgetInfo: AppWidgetProviderInfo? = null
     private var pendingDragSpanX = 1
     private var pendingDragSpanY = 1
-    /** "stack" | "gif" | "drawer" when dragging a Romaster custom item from the picker */
+    /** "stack" | "gif" | "drawer" | "assembly" when dragging a Romaster custom item from the picker */
     private var pendingDragCustomType: String? = null
+    /** When pendingDragCustomType == "assembly", the saved assembly template id. */
+    private var pendingDragAssemblyId: String? = null
     private var pendingGifItemId: String? = null
     private var pendingDrawerIconItemId: String? = null
     /** Full-screen overlay used for Nova-style drawer shortcut placement (same window as home). */
@@ -1011,6 +1015,38 @@ class HomeActivity : AppCompatActivity() {
                     container.addView(cv)
                     positionWidget(cv, item)
                 }
+                item.isModularWidget -> {
+                    if (!item.freePlacement && clampItemToGrid(item)) needSaveClamp = true
+                    val mv = createModularWidgetView(item) ?: continue
+                    val rect = if (item.freePlacement) {
+                        val fb = gridRect(item.cellX, item.cellY, item.spanX.coerceAtLeast(1), item.spanY.coerceAtLeast(1))
+                        android.graphics.Rect(0, 0,
+                            (if (item.freeW > 0) item.freeW else fb.width()).coerceAtLeast(1),
+                            (if (item.freeH > 0) item.freeH else fb.height()).coerceAtLeast(1))
+                    } else {
+                        gridRect(item.cellX, item.cellY, item.spanX, item.spanY)
+                    }
+                    mv.layoutParams = FrameLayout.LayoutParams(rect.width().coerceAtLeast(1), rect.height().coerceAtLeast(1))
+                    positionWidget(mv, item)
+                    container.addView(mv)
+                    positionWidget(mv, item)
+                }
+                item.isAssembledWidget -> {
+                    if (!item.freePlacement && clampItemToGrid(item)) needSaveClamp = true
+                    val av = createAssembledWidgetView(item) ?: continue
+                    val rect = if (item.freePlacement) {
+                        val fb = gridRect(item.cellX, item.cellY, item.spanX.coerceAtLeast(1), item.spanY.coerceAtLeast(1))
+                        android.graphics.Rect(0, 0,
+                            (if (item.freeW > 0) item.freeW else fb.width()).coerceAtLeast(1),
+                            (if (item.freeH > 0) item.freeH else fb.height()).coerceAtLeast(1))
+                    } else {
+                        gridRect(item.cellX, item.cellY, item.spanX, item.spanY)
+                    }
+                    av.layoutParams = FrameLayout.LayoutParams(rect.width().coerceAtLeast(1), rect.height().coerceAtLeast(1))
+                    positionWidget(av, item)
+                    container.addView(av)
+                    positionWidget(av, item)
+                }
                 item.isWidget -> {
                     if (!item.freePlacement && clampItemToGrid(item)) needSaveClamp = true
                     val wv = createWidgetView(item) ?: continue
@@ -1611,6 +1647,14 @@ class HomeActivity : AppCompatActivity() {
                     closeDrawerAnimated()
                     startCustomWidgetDragFromPicker("clock", sx, sy, event)
                 },
+                onPickModular = {
+                    closeDrawerAnimated()
+                    placeModularWidget()
+                },
+                onLongPressDragModular = { sx, sy, event ->
+                    closeDrawerAnimated()
+                    startCustomWidgetDragFromPicker("modular", sx, sy, event)
+                },
                 onPickDrawer = {
                     closeDrawerAnimated()
                     placeDrawerShortcut()
@@ -1618,6 +1662,20 @@ class HomeActivity : AppCompatActivity() {
                 onLongPressDragDrawer = { sx, sy, event ->
                     closeDrawerAnimated()
                     startCustomWidgetDragFromPicker("drawer", sx, sy, event)
+                },
+                onPickAssembly = { asm ->
+                    closeDrawerAnimated()
+                    placeAssembledModule(asm)
+                },
+                onLongPressDragAssembly = { asm, sx, sy, event ->
+                    closeDrawerAnimated()
+                    startAssemblyDragFromPicker(asm, sx, sy, event)
+                },
+                onDeleteAssembly = { asm ->
+                    AssembledModuleStore.delete(this, asm.id)
+                    Toast.makeText(this, "Ensamble eliminado", Toast.LENGTH_SHORT).show()
+                    // Rebuild widget list in the open drawer (filterFunction → rebuild)
+                    drawerWidgetFilter?.invoke("")
                 }
             )
             picker.attachTo(host)
@@ -2604,6 +2662,16 @@ class HomeActivity : AppCompatActivity() {
                         val cv = createClockWidgetView(item) ?: continue
                         positionWidget(cv, item)
                         layer.addView(cv)
+                    }
+                    item.isModularWidget -> {
+                        val mv = createModularWidgetView(item) ?: continue
+                        positionWidget(mv, item)
+                        layer.addView(mv)
+                    }
+                    item.isAssembledWidget -> {
+                        val av = createAssembledWidgetView(item) ?: continue
+                        positionWidget(av, item)
+                        layer.addView(av)
                     }
                     item.isWidget -> {
                         val wv = createWidgetView(item) ?: continue
@@ -3808,21 +3876,59 @@ class HomeActivity : AppCompatActivity() {
             }
         } catch (_: Exception) {}
         dropOverlay = null
-        // Dropping a Romaster custom widget (stack / gif) from the picker
+        // Dropping a Romaster custom widget (stack / gif / assembly) from the picker
         val customType = pendingDragCustomType
         if (customType != null) {
             val sx = dragOriginSpanX.coerceAtLeast(1).coerceAtMost(columns.coerceAtLeast(1))
             val sy = dragOriginSpanY.coerceAtLeast(1).coerceAtMost(rows.coerceAtLeast(1))
             cellX = cellX.coerceIn(0, (columns - sx).coerceAtLeast(0))
             cellY = cellY.coerceIn(0, (rows - sy).coerceAtLeast(0))
+            // Capture before cleanupDrag() clears these
+            val asmId = pendingDragAssemblyId
+            val freeDropX: Float
+            val freeDropY: Float
+            val freeView = draggingWidgetView
+            if (freeView != null && freeView.tag == "pending_assembly_shadow") {
+                val lp = freeView.layoutParams as? FrameLayout.LayoutParams
+                freeDropX = (lp?.leftMargin ?: 0).toFloat()
+                freeDropY = (lp?.topMargin ?: 0).toFloat()
+            } else {
+                val deskLoc = IntArray(2)
+                binding.desktopContainer.getLocationOnScreen(deskLoc)
+                freeDropX = (rawX - deskLoc[0] - dragGrabOffsetX).coerceAtLeast(0f)
+                freeDropY = (rawY - deskLoc[1] - dragGrabOffsetY).coerceAtLeast(0f)
+            }
             pendingDragCustomType = null
-            FileLogger.log("WidgetBind", "dropCustom type=$customType span=${sx}x${sy} cell=$cellX,$cellY")
+            FileLogger.log(
+                "WidgetBind",
+                "dropCustom type=$customType span=${sx}x${sy} cell=$cellX,$cellY free=$freeDropX,$freeDropY asm=$asmId"
+            )
+            // Remove temp free-drag shadow for assembly
+            if (freeView != null && freeView.tag == "pending_assembly_shadow") {
+                try { (freeView.parent as? ViewGroup)?.removeView(freeView) } catch (_: Exception) {}
+                draggingWidgetView = null
+            }
             cleanupDrag()
             when (customType) {
                 "stack" -> placeEmptyWidgetStackAt(cellX, cellY, sx, sy)
                 "gif" -> placeGifWidgetAt(cellX, cellY, sx, sy, openPicker = true)
                 "clock" -> placeClockWidgetAt(cellX, cellY, sx, sy)
+                "modular" -> placeModularWidgetAt(cellX, cellY, sx, sy, openEditor = true)
                 "drawer" -> placeDrawerShortcutAt(cellX, cellY)
+                "assembly" -> {
+                    val asm = asmId?.let { AssembledModuleStore.get(this, it) }
+                    if (asm != null) {
+                        placeAssembledModuleInternal(
+                            asm,
+                            freeX = freeDropX,
+                            freeY = freeDropY,
+                            cellX = cellX,
+                            cellY = cellY
+                        )
+                    } else {
+                        Toast.makeText(this, "No se encontró el ensamble", Toast.LENGTH_SHORT).show()
+                    }
+                }
             }
             return
         }
@@ -4049,6 +4155,10 @@ class HomeActivity : AppCompatActivity() {
         draggingWidgetView?.let { v ->
             try { v.elevation = 0f } catch (_: Exception) {}
             try { v.visibility = View.VISIBLE } catch (_: Exception) {}
+            // Temp free-drag shadow for assemblies from the picker — always remove
+            if (v.tag == "pending_assembly_shadow") {
+                try { (v.parent as? ViewGroup)?.removeView(v) } catch (_: Exception) {}
+            }
         }
         draggingWidgetView = null
         try {
@@ -4062,6 +4172,7 @@ class HomeActivity : AppCompatActivity() {
         draggingHomeItem = null
         pendingDragWidgetInfo = null
         pendingDragCustomType = null
+        pendingDragAssemblyId = null
         // Always release interaction locks after any drag ends (free or grid)
         iconLongPressActive = false
         suppressEmptyLongPress = false
@@ -4242,16 +4353,19 @@ class HomeActivity : AppCompatActivity() {
             }
             elevation = 80f * density
         }
-        val loc = IntArray(2)
-        anchor.getLocationOnScreen(loc)
-        val rootLoc = IntArray(2)
-        binding.homeRoot.getLocationOnScreen(rootLoc)
+        panel.measure(
+            View.MeasureSpec.makeMeasureSpec((240 * density).toInt(), View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val mw = panel.measuredWidth.coerceAtLeast((160 * density).toInt())
+        val mh = panel.measuredHeight
+        val (ml, mt) = smartMenuMargins(anchor, mw, mh)
         val lp = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT
         )
-        lp.leftMargin = (loc[0] - rootLoc[0]).coerceAtLeast(8)
-        lp.topMargin = (loc[1] - rootLoc[1] + anchor.height + (4 * density).toInt()).coerceAtLeast(8)
+        lp.leftMargin = ml
+        lp.topMargin = mt
         overlay.addView(panel, lp)
         (binding.homeRoot as ViewGroup).addView(overlay)
         stackMenuView = overlay
@@ -4955,6 +5069,14 @@ class HomeActivity : AppCompatActivity() {
                 dismissWidgetSheet()
                 startCustomWidgetDragFromPicker("clock", sx, sy, event)
             },
+            onPickModular = {
+                dismissWidgetSheet()
+                placeModularWidget()
+            },
+            onLongPressDragModular = { sx, sy, event ->
+                dismissWidgetSheet()
+                startCustomWidgetDragFromPicker("modular", sx, sy, event)
+            },
             onPickDrawer = {
                 dismissWidgetSheet()
                 placeDrawerShortcut()
@@ -4962,6 +5084,19 @@ class HomeActivity : AppCompatActivity() {
             onLongPressDragDrawer = { sx, sy, event ->
                 dismissWidgetSheet()
                 startCustomWidgetDragFromPicker("drawer", sx, sy, event)
+            },
+            onPickAssembly = { asm ->
+                dismissWidgetSheet()
+                placeAssembledModule(asm)
+            },
+            onLongPressDragAssembly = { asm, sx, sy, event ->
+                dismissWidgetSheet()
+                startAssemblyDragFromPicker(asm, sx, sy, event)
+            },
+            onDeleteAssembly = { asm ->
+                AssembledModuleStore.delete(this, asm.id)
+                Toast.makeText(this, "Ensamble eliminado", Toast.LENGTH_SHORT).show()
+                dismissWidgetSheet()
             }
         )
         picker.attachTo(content)
@@ -5464,12 +5599,22 @@ class HomeActivity : AppCompatActivity() {
                     lastSizeOptionsAt.remove(widgetId)
                     applyWidgetSizeOptions(widgetId, hv, info, hv.width, hv.height)
                 }
+                // If still showing the system error shell, force a silent recovery once
+                if (hv != null && hostViewShowsWidgetError(hv)) {
+                    FileLogger.log("WidgetBind", "nudge detected error shell id=$widgetId — requesting refresh")
+                    try {
+                        // Drop hardware layer temporarily; some devices fail RemoteViews under heavy GPU load
+                        hv.setLayerType(View.LAYER_TYPE_NONE, null)
+                        (hv.parent as? View)?.setLayerType(View.LAYER_TYPE_NONE, null)
+                    } catch (_: Exception) {}
+                }
             } catch (_: Exception) {}
             requestProviderRefresh(widgetId, info)
         }
-        binding.desktopContainer.postDelayed({ nudgeWidget() }, 400L)
-        binding.desktopContainer.postDelayed({ nudgeWidget() }, 1500L)
-        binding.desktopContainer.postDelayed({ nudgeWidget() }, 4000L)
+        binding.desktopContainer.postDelayed({ nudgeWidget() }, 250L)
+        binding.desktopContainer.postDelayed({ nudgeWidget() }, 800L)
+        binding.desktopContainer.postDelayed({ nudgeWidget() }, 2000L)
+        binding.desktopContainer.postDelayed({ nudgeWidget() }, 4500L)
         // Do not auto-show resize frame on place — user opens it via long-press menu
     }
 
@@ -5752,6 +5897,702 @@ class HomeActivity : AppCompatActivity() {
         renderDesktop()
     }
 
+    private fun placeModularWidget() {
+        val sx = 4.coerceAtMost(columns.coerceAtLeast(1))
+        val sy = 2.coerceAtMost(rows.coerceAtLeast(1))
+        val free = findFreeCellForSpan(sx, sy)
+            ?: run {
+                Toast.makeText(this, "No hay espacio libre para el módulo", Toast.LENGTH_SHORT).show()
+                return
+            }
+        placeModularWidgetAt(free.x, free.y, sx, sy, openEditor = true)
+    }
+
+    private fun placeModularWidgetAt(cellX: Int, cellY: Int, spanX: Int, spanY: Int, openEditor: Boolean) {
+        val item = HomeItem(
+            id = "modular_" + java.util.UUID.randomUUID().toString().take(8),
+            packageName = "com.romaster.launcher",
+            activityName = "ModularWidget",
+            label = "Widget modular",
+            screen = currentPage,
+            cellX = cellX,
+            cellY = cellY,
+            spanX = spanX.coerceAtLeast(1),
+            spanY = spanY.coerceAtLeast(1),
+            isModularWidget = true,
+            modularFormula = "\$df(hh:mm)\$",
+            modularColor1 = 0xFFFFFFFF.toInt(),
+            modularColor2 = 0xFF00E5FF.toInt(),
+            modularGradient = false
+        )
+        homeItems.add(item)
+        try { saveAllItems() } catch (_: Exception) {}
+        desktopNeedsFullRender = true
+        renderDesktop()
+        if (openEditor) openModularEditor(item)
+    }
+
+    private var pendingModularEditId: String? = null
+    private val modularEditorLauncher = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode != RESULT_OK) return@registerForActivityResult
+        val data = result.data ?: return@registerForActivityResult
+        val id = data.getStringExtra(ModularWidgetEditorActivity.EXTRA_ITEM_ID)
+            ?: pendingModularEditId
+            ?: return@registerForActivityResult
+        val live = homeItems.find { it.id == id && it.isModularWidget } ?: return@registerForActivityResult
+        live.modularFormula = data.getStringExtra(ModularWidgetEditorActivity.RESULT_FORMULA)
+            ?: live.modularFormula
+        live.modularFontPath = data.getStringExtra(ModularWidgetEditorActivity.RESULT_FONT_PATH)
+            ?: live.modularFontPath
+        live.modularColor1 = data.getIntExtra(ModularWidgetEditorActivity.RESULT_COLOR1, live.modularColor1)
+        live.modularColor2 = data.getIntExtra(ModularWidgetEditorActivity.RESULT_COLOR2, live.modularColor2)
+        live.modularGradient = data.getBooleanExtra(ModularWidgetEditorActivity.RESULT_GRADIENT, live.modularGradient)
+        live.modularTextSizeSp = data.getFloatExtra(
+            ModularWidgetEditorActivity.RESULT_TEXT_SIZE, live.modularTextSizeSp
+        ).coerceIn(8f, 200f)
+        live.modularBlendStrength = data.getFloatExtra(
+            ModularWidgetEditorActivity.RESULT_BLEND, live.modularBlendStrength
+        ).coerceIn(0f, 1f)
+        live.modularBlendCenter = data.getFloatExtra(
+            ModularWidgetEditorActivity.RESULT_BLEND_CENTER, live.modularBlendCenter
+        ).coerceIn(0f, 1f)
+        live.modularGradientVertical = data.getBooleanExtra(
+            ModularWidgetEditorActivity.RESULT_GRAD_VERTICAL, live.modularGradientVertical
+        )
+        live.modularAlign = data.getIntExtra(
+            ModularWidgetEditorActivity.RESULT_ALIGN, live.modularAlign
+        )
+        pendingModularEditId = null
+        try { saveAllItems() } catch (_: Exception) {}
+        desktopNeedsFullRender = true
+        renderDesktop()
+    }
+
+    private fun openModularEditor(item: HomeItem) {
+        pendingModularEditId = item.id
+        // Pass the on-screen pixel size so the editor preview matches the real widget
+        calculateMetrics()
+        val (ww, wh) = modularWidgetPixelSize(item)
+        val intent = Intent(this, ModularWidgetEditorActivity::class.java).apply {
+            putExtra(ModularWidgetEditorActivity.EXTRA_ITEM_ID, item.id)
+            putExtra(ModularWidgetEditorActivity.EXTRA_FORMULA, item.modularFormula)
+            putExtra(ModularWidgetEditorActivity.EXTRA_FONT_PATH, item.modularFontPath)
+            putExtra(ModularWidgetEditorActivity.EXTRA_COLOR1, item.modularColor1)
+            putExtra(ModularWidgetEditorActivity.EXTRA_COLOR2, item.modularColor2)
+            putExtra(ModularWidgetEditorActivity.EXTRA_GRADIENT, item.modularGradient)
+            putExtra(ModularWidgetEditorActivity.EXTRA_TEXT_SIZE, item.modularTextSizeSp)
+            putExtra(ModularWidgetEditorActivity.EXTRA_BLEND, item.modularBlendStrength)
+            putExtra(ModularWidgetEditorActivity.EXTRA_BLEND_CENTER, item.modularBlendCenter)
+            putExtra(ModularWidgetEditorActivity.EXTRA_GRAD_VERTICAL, item.modularGradientVertical)
+            putExtra(ModularWidgetEditorActivity.EXTRA_ALIGN, item.modularAlign)
+            putExtra(ModularWidgetEditorActivity.EXTRA_WIDGET_W, ww)
+            putExtra(ModularWidgetEditorActivity.EXTRA_WIDGET_H, wh)
+        }
+        modularEditorLauncher.launch(intent)
+    }
+
+    /** Pixel width/height of a modular (or any) widget as currently laid out on the desktop. */
+    private fun modularWidgetPixelSize(item: HomeItem): Pair<Int, Int> {
+        if (item.freePlacement) {
+            val fb = gridRect(
+                item.cellX, item.cellY,
+                item.spanX.coerceAtLeast(1), item.spanY.coerceAtLeast(1)
+            )
+            val w = (if (item.freeW > 0) item.freeW else fb.width()).coerceAtLeast(1)
+            val h = (if (item.freeH > 0) item.freeH else fb.height()).coerceAtLeast(1)
+            return w to h
+        }
+        val rect = gridRect(
+            item.cellX, item.cellY,
+            item.spanX.coerceAtLeast(1), item.spanY.coerceAtLeast(1)
+        )
+        return rect.width().coerceAtLeast(1) to rect.height().coerceAtLeast(1)
+    }
+
+    private fun itemDesktopOrigin(item: HomeItem): Pair<Float, Float> {
+        if (item.freePlacement) return item.freeX to item.freeY
+        val r = gridRect(item.cellX, item.cellY, item.spanX.coerceAtLeast(1), item.spanY.coerceAtLeast(1))
+        return r.left.toFloat() to r.top.toFloat()
+    }
+
+    private fun findDesktopItemView(itemId: String): View? {
+        val host = binding.desktopContainer
+        for (i in 0 until host.childCount) {
+            val v = host.getChildAt(i)
+            if (v.tag == itemId) return v
+        }
+        return null
+    }
+
+    /**
+     * Dialog: grid of modular + GIF widgets on the current page with checkboxes.
+     * Saves a live-recreateable assembly with composite preview for the picker.
+     */
+    private fun showAssembleModulesDialog(preselectId: String? = null) {
+        val candidates = homeItems.filter {
+            (it.isModularWidget || it.isGifWidget) && it.screen == currentPage && !it.isDock
+        }
+        if (candidates.isEmpty()) {
+            Toast.makeText(this, "No hay módulos ni IMG/GIF en esta página", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val density = resources.displayMetrics.density
+        val selected = linkedSetOf<String>()
+        if (preselectId != null && candidates.any { it.id == preselectId }) {
+            selected.add(preselectId)
+        }
+
+        val scroll = android.widget.ScrollView(this)
+        val grid = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((12 * density).toInt(), (8 * density).toInt(), (12 * density).toInt(), (8 * density).toInt())
+        }
+
+        var row: LinearLayout? = null
+        var col = 0
+        for (item in candidates.sortedBy { it.zOrder }) {
+            if (row == null || col >= 2) {
+                row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = (10 * density).toInt() }
+                }
+                grid.addView(row)
+                col = 0
+            }
+            val cell = FrameLayout(this).apply {
+                layoutParams = LinearLayout.LayoutParams(0, (120 * density).toInt(), 1f).apply {
+                    if (col == 0) marginEnd = (6 * density).toInt() else marginStart = (6 * density).toInt()
+                }
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    cornerRadius = 12f * density
+                    setColor(0xFF1A1A1A.toInt())
+                    setStroke((1 * density).toInt(), 0x33FFFFFF)
+                }
+            }
+            val thumb = android.widget.ImageView(this).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+                scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+                setPadding((6 * density).toInt(), (6 * density).toInt(), (6 * density).toInt(), (6 * density).toInt())
+            }
+            // Capture a small preview of the live view
+            findDesktopItemView(item.id)?.let { v ->
+                try {
+                    if (v.width > 0 && v.height > 0) {
+                        val bmp = android.graphics.Bitmap.createBitmap(
+                            v.width.coerceAtLeast(1), v.height.coerceAtLeast(1),
+                            android.graphics.Bitmap.Config.ARGB_8888
+                        )
+                        val c = android.graphics.Canvas(bmp)
+                        v.draw(c)
+                        thumb.setImageBitmap(bmp)
+                    }
+                } catch (_: Exception) {}
+            }
+            if (thumb.drawable == null) {
+                // Placeholder label
+                cell.addView(TextView(this).apply {
+                    text = if (item.isGifWidget) "IMG/GIF" else "Módulo"
+                    gravity = Gravity.CENTER
+                    setTextColor(0xFF90CAF9.toInt())
+                    layoutParams = FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                })
+            } else {
+                cell.addView(thumb)
+            }
+            val check = android.widget.CheckBox(this).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP or Gravity.END
+                )
+                isChecked = item.id in selected
+                setOnCheckedChangeListener { _, isChecked ->
+                    if (isChecked) selected.add(item.id) else selected.remove(item.id)
+                }
+            }
+            cell.addView(check)
+            cell.setOnClickListener { check.isChecked = !check.isChecked }
+            row!!.addView(cell)
+            col++
+        }
+        scroll.addView(grid)
+
+        AlertDialog.Builder(this)
+            .setTitle("Ensamblar módulos")
+            .setView(scroll)
+            .setPositiveButton("Guardar") { _, _ ->
+                if (selected.size < 2) {
+                    Toast.makeText(this, "Seleccioná al menos 2 módulos", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                promptAssemblyNameAndSave(candidates.filter { it.id in selected })
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun promptAssemblyNameAndSave(items: List<HomeItem>) {
+        val input = android.widget.EditText(this).apply {
+            hint = "Nombre del ensamble"
+            setText("Ensamble ${AssembledModuleStore.list(this@HomeActivity).size + 1}")
+            setSingleLine()
+            setPadding(48, 32, 48, 32)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Nombre del ensamble")
+            .setView(input)
+            .setPositiveButton("Confirmar") { _, _ ->
+                val name = input.text?.toString()?.trim().orEmpty().ifBlank { "Ensamble" }
+                saveAssemblyFromItems(name, items)
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun saveAssemblyFromItems(name: String, items: List<HomeItem>) {
+        calculateMetrics()
+        val origins = items.map { it to itemDesktopOrigin(it) }
+        val sizes = items.map { modularWidgetPixelSize(it) }
+        var minX = Float.MAX_VALUE
+        var minY = Float.MAX_VALUE
+        var maxX = Float.MIN_VALUE
+        var maxY = Float.MIN_VALUE
+        items.forEachIndexed { i, item ->
+            val (ox, oy) = origins[i].second
+            val (w, h) = sizes[i]
+            minX = minOf(minX, ox)
+            minY = minOf(minY, oy)
+            maxX = maxOf(maxX, ox + w)
+            maxY = maxOf(maxY, oy + h)
+        }
+        val totalW = (maxX - minX).toInt().coerceAtLeast(1)
+        val totalH = (maxY - minY).toInt().coerceAtLeast(1)
+
+        val members = items.sortedBy { it.zOrder }.map { item ->
+            val (ox, oy) = itemDesktopOrigin(item)
+            val (w, h) = modularWidgetPixelSize(item)
+            if (item.isGifWidget) {
+                AssembledModuleStore.Member(
+                    kind = "gif",
+                    relX = ox - minX,
+                    relY = oy - minY,
+                    width = w,
+                    height = h,
+                    zOrder = item.zOrder,
+                    gifPath = item.gifPath,
+                    gifAspectMode = item.gifAspectMode
+                )
+            } else {
+                AssembledModuleStore.Member(
+                    kind = "modular",
+                    relX = ox - minX,
+                    relY = oy - minY,
+                    width = w,
+                    height = h,
+                    zOrder = item.zOrder,
+                    modularFormula = item.modularFormula,
+                    modularFontPath = item.modularFontPath,
+                    modularColor1 = item.modularColor1,
+                    modularColor2 = item.modularColor2,
+                    modularGradient = item.modularGradient,
+                    modularTextSizeSp = item.modularTextSizeSp,
+                    modularBlendStrength = item.modularBlendStrength,
+                    modularBlendCenter = item.modularBlendCenter,
+                    modularGradientVertical = item.modularGradientVertical,
+                    modularAlign = item.modularAlign
+                )
+            }
+        }
+
+        // Composite preview in the exact relative layout (modules + GIF/PNG content)
+        val bmp = android.graphics.Bitmap.createBitmap(totalW, totalH, android.graphics.Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(bmp)
+        canvas.drawColor(android.graphics.Color.TRANSPARENT)
+        fun decodeMemberImage(path: String): android.graphics.Bitmap? {
+            if (path.isBlank()) return null
+            val src = File(path)
+            if (!src.isFile) return null
+            return try {
+                if (path.lowercase().endsWith(".gif")) {
+                    val decoder = android.graphics.ImageDecoder.createSource(src)
+                    android.graphics.ImageDecoder.decodeBitmap(decoder) { dec, _, _ ->
+                        dec.isMutableRequired = false
+                        dec.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+                    }
+                } else {
+                    val opts = android.graphics.BitmapFactory.Options().apply {
+                        inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+                    }
+                    android.graphics.BitmapFactory.decodeFile(src.absolutePath, opts)
+                }
+            } catch (_: Exception) {
+                try {
+                    android.graphics.BitmapFactory.decodeFile(src.absolutePath)
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        }
+        for (item in items.sortedBy { it.zOrder }) {
+            val (ox, oy) = itemDesktopOrigin(item)
+            val (iw, ih) = modularWidgetPixelSize(item)
+            try {
+                canvas.save()
+                canvas.translate(ox - minX, oy - minY)
+                // Always prefer decoding the media file for IMG/GIF so the preview is reliable
+                if (item.isGifWidget && item.gifPath.isNotBlank()) {
+                    val frame = decodeMemberImage(item.gifPath)
+                    if (frame != null) {
+                        val dest = android.graphics.Rect(0, 0, iw.coerceAtLeast(1), ih.coerceAtLeast(1))
+                        canvas.drawBitmap(frame, null, dest, null)
+                    } else {
+                        // Fall back to view draw if decode fails
+                        val v = findDesktopItemView(item.id)
+                        if (v != null && v.width > 0 && v.height > 0) {
+                            if (v.width != iw || v.height != ih) {
+                                canvas.scale(
+                                    iw.toFloat() / v.width.coerceAtLeast(1),
+                                    ih.toFloat() / v.height.coerceAtLeast(1)
+                                )
+                            }
+                            v.draw(canvas)
+                        }
+                    }
+                } else {
+                    val v = findDesktopItemView(item.id)
+                    if (v != null && v.width > 0 && v.height > 0) {
+                        if (v.width != iw || v.height != ih) {
+                            canvas.scale(
+                                iw.toFloat() / v.width.coerceAtLeast(1),
+                                ih.toFloat() / v.height.coerceAtLeast(1)
+                            )
+                        }
+                        v.draw(canvas)
+                    }
+                }
+                canvas.restore()
+            } catch (_: Exception) {
+                try { canvas.restore() } catch (_: Exception) {}
+            }
+        }
+
+        // Build assembly JSON for the single live widget
+        val assemblyRoot = org.json.JSONObject().apply {
+            put("designW", totalW)
+            put("designH", totalH)
+            put("name", name)
+            val memArr = org.json.JSONArray()
+            members.forEach { m ->
+                memArr.put(org.json.JSONObject().apply {
+                    put("kind", m.kind)
+                    put("relX", m.relX.toDouble())
+                    put("relY", m.relY.toDouble())
+                    put("width", m.width)
+                    put("height", m.height)
+                    put("zOrder", m.zOrder)
+                    put("modularFormula", m.modularFormula)
+                    put("modularFontPath", m.modularFontPath)
+                    put("modularColor1", m.modularColor1)
+                    put("modularColor2", m.modularColor2)
+                    put("modularGradient", m.modularGradient)
+                    put("modularTextSizeSp", m.modularTextSizeSp.toDouble())
+                    put("modularBlendStrength", m.modularBlendStrength.toDouble())
+                    put("modularBlendCenter", m.modularBlendCenter.toDouble())
+                    put("modularGradientVertical", m.modularGradientVertical)
+                    put("modularAlign", m.modularAlign)
+                    put("gifPath", m.gifPath)
+                    put("gifAspectMode", m.gifAspectMode)
+                })
+            }
+            put("members", memArr)
+        }
+
+        try {
+            AssembledModuleStore.save(this, name, totalW, totalH, members, bmp)
+        } catch (_: Exception) {}
+
+        // Replace individual widgets with one assembled unit at the bounding box
+        val ids = items.map { it.id }.toSet()
+        homeItems.removeAll { it.id in ids }
+        val cw = cellWidth.coerceAtLeast(1f)
+        val ch = cellHeight.coerceAtLeast(1f)
+        val spanX = ((totalW / cw).toInt()).coerceAtLeast(1).coerceAtMost(columns)
+        val spanY = ((totalH / ch).toInt()).coerceAtLeast(1).coerceAtMost(rows)
+        val asmItem = HomeItem(
+            id = "asm_" + UUID.randomUUID().toString().take(8),
+            label = name,
+            screen = currentPage,
+            cellX = 0,
+            cellY = 0,
+            spanX = spanX,
+            spanY = spanY,
+            isAssembledWidget = true,
+            assemblyJson = assemblyRoot.toString(),
+            freePlacement = true,
+            freeX = minX,
+            freeY = minY,
+            freeW = totalW,
+            freeH = totalH,
+            zOrder = (homeItems.maxOfOrNull { it.zOrder } ?: 0) + 1
+        )
+        homeItems.add(asmItem)
+        try { saveAllItems() } catch (_: Exception) {}
+        desktopNeedsFullRender = true
+        renderDesktop()
+        Toast.makeText(this, "Ensamble \"$name\" creado", Toast.LENGTH_SHORT).show()
+    }
+
+    /** Place a saved assembly template as a single movable/resizable widget. */
+    private fun placeAssembledModule(asm: AssembledModuleStore.Assembly) {
+        calculateMetrics()
+        val baseX = cellWidth * 0.25f
+        val baseY = cellHeight * 0.25f
+        placeAssembledModuleInternal(asm, freeX = baseX, freeY = baseY, cellX = 0, cellY = 0)
+    }
+
+    private fun placeAssembledModuleAt(asm: AssembledModuleStore.Assembly, cellX: Int, cellY: Int) {
+        calculateMetrics()
+        val origin = gridRect(cellX, cellY, 1, 1)
+        placeAssembledModuleInternal(
+            asm,
+            freeX = origin.left.toFloat(),
+            freeY = origin.top.toFloat(),
+            cellX = cellX,
+            cellY = cellY
+        )
+    }
+
+    private fun placeAssembledModuleInternal(
+        asm: AssembledModuleStore.Assembly,
+        freeX: Float,
+        freeY: Float,
+        cellX: Int,
+        cellY: Int
+    ) {
+        val assemblyRoot = org.json.JSONObject().apply {
+            put("designW", asm.totalW)
+            put("designH", asm.totalH)
+            put("name", asm.name)
+            val memArr = org.json.JSONArray()
+            asm.members.forEach { m ->
+                memArr.put(org.json.JSONObject().apply {
+                    put("kind", m.kind)
+                    put("relX", m.relX.toDouble())
+                    put("relY", m.relY.toDouble())
+                    put("width", m.width)
+                    put("height", m.height)
+                    put("zOrder", m.zOrder)
+                    put("modularFormula", m.modularFormula)
+                    put("modularFontPath", m.modularFontPath)
+                    put("modularColor1", m.modularColor1)
+                    put("modularColor2", m.modularColor2)
+                    put("modularGradient", m.modularGradient)
+                    put("modularTextSizeSp", m.modularTextSizeSp.toDouble())
+                    put("modularBlendStrength", m.modularBlendStrength.toDouble())
+                    put("modularBlendCenter", m.modularBlendCenter.toDouble())
+                    put("modularGradientVertical", m.modularGradientVertical)
+                    put("modularAlign", m.modularAlign)
+                    put("gifPath", m.gifPath)
+                    put("gifAspectMode", m.gifAspectMode)
+                })
+            }
+            put("members", memArr)
+        }
+        val cw = cellWidth.coerceAtLeast(1f)
+        val ch = cellHeight.coerceAtLeast(1f)
+        val spanX = ((asm.totalW / cw).toInt()).coerceAtLeast(1).coerceAtMost(columns)
+        val spanY = ((asm.totalH / ch).toInt()).coerceAtLeast(1).coerceAtMost(rows)
+        val item = HomeItem(
+            id = "asm_" + UUID.randomUUID().toString().take(8),
+            label = asm.name,
+            screen = currentPage,
+            cellX = cellX,
+            cellY = cellY,
+            spanX = spanX,
+            spanY = spanY,
+            isAssembledWidget = true,
+            assemblyJson = assemblyRoot.toString(),
+            freePlacement = true,
+            freeX = freeX,
+            freeY = freeY,
+            freeW = asm.totalW,
+            freeH = asm.totalH,
+            zOrder = (homeItems.maxOfOrNull { it.zOrder } ?: 0) + 1
+        )
+        homeItems.add(item)
+        try { saveAllItems() } catch (_: Exception) {}
+        desktopNeedsFullRender = true
+        renderDesktop()
+        Toast.makeText(this, "Ensamble \"${asm.name}\" colocado", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun startAssemblyDragFromPicker(
+        asm: AssembledModuleStore.Assembly,
+        spanX: Int,
+        spanY: Int,
+        event: MotionEvent
+    ) {
+        if (draggingApp != null) return
+        calculateMetrics()
+        dismissWidgetSheet()
+        exitOverviewMode()
+        calculateMetrics()
+        iconLongPressActive = true
+        suppressEmptyLongPress = true
+        pendingDragAssemblyId = asm.id
+        pendingDragCustomType = "assembly"
+        pendingDragWidgetInfo = null
+        val sw = asm.totalW.coerceAtLeast(1)
+        val sh = asm.totalH.coerceAtLeast(1)
+        pendingDragSpanX = spanX.coerceAtLeast(1)
+        pendingDragSpanY = spanY.coerceAtLeast(1)
+        dragOriginSpanX = pendingDragSpanX
+        dragOriginSpanY = pendingDragSpanY
+        dragStartRawX = event.rawX
+        dragStartRawY = event.rawY
+        val fake = AppInfo(
+            packageName = "romaster.assembly",
+            activityName = asm.id,
+            label = asm.name,
+            icon = null
+        )
+        draggingApp = fake
+        // Free-placement pending item so the shadow follows the finger without grid snap
+        draggingHomeItem = HomeItem(
+            id = "pending_assembly",
+            label = asm.name,
+            spanX = pendingDragSpanX,
+            spanY = pendingDragSpanY,
+            isAssembledWidget = true,
+            freePlacement = true,
+            freeW = sw,
+            freeH = sh
+        )
+        val density = resources.displayMetrics.density
+        val preview = ImageView(this).apply {
+            tag = "pending_assembly_shadow"
+            layoutParams = FrameLayout.LayoutParams(sw, sh)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setBackgroundColor(0xCC000000.toInt())
+            elevation = 40f * density
+            alpha = 0.95f
+            try {
+                val f = File(asm.previewPath)
+                if (f.exists()) {
+                    val bmp = android.graphics.BitmapFactory.decodeFile(f.absolutePath)
+                    if (bmp != null) setImageBitmap(bmp)
+                }
+            } catch (_: Exception) {}
+        }
+        // Prefer free-drag path (move real view under finger)
+        draggingWidgetView = preview
+        dragShadow = null
+        try { dropOverlay?.visibility = View.GONE } catch (_: Exception) {}
+        binding.desktopContainer.addView(preview)
+        dragGrabOffsetX = sw / 2f
+        dragGrabOffsetY = sh / 2f
+        val deskLoc = IntArray(2)
+        binding.desktopContainer.getLocationOnScreen(deskLoc)
+        val lp = preview.layoutParams as FrameLayout.LayoutParams
+        lp.leftMargin = (event.rawX - deskLoc[0] - dragGrabOffsetX).toInt()
+        lp.topMargin = (event.rawY - deskLoc[1] - dragGrabOffsetY).toInt()
+        lp.gravity = Gravity.TOP or Gravity.START
+        preview.layoutParams = lp
+    }
+
+    /** Split an assembled widget back into individual free-positioned members. */
+    private fun disassembleModule(item: HomeItem) {
+        if (!item.isAssembledWidget || item.assemblyJson.isBlank()) return
+        val root = try {
+            org.json.JSONObject(item.assemblyJson)
+        } catch (_: Exception) {
+            return
+        }
+        val designW = root.optInt("designW", item.freeW.coerceAtLeast(1)).coerceAtLeast(1)
+        val designH = root.optInt("designH", item.freeH.coerceAtLeast(1)).coerceAtLeast(1)
+        val curW = (if (item.freeW > 0) item.freeW else designW).toFloat()
+        val curH = (if (item.freeH > 0) item.freeH else designH).toFloat()
+        val sx = curW / designW
+        val sy = curH / designH
+        val originX = if (item.freePlacement) item.freeX else itemDesktopOrigin(item).first
+        val originY = if (item.freePlacement) item.freeY else itemDesktopOrigin(item).second
+        val arr = root.optJSONArray("members") ?: org.json.JSONArray()
+        val baseZ = item.zOrder
+        homeItems.removeAll { it.id == item.id }
+        for (i in 0 until arr.length()) {
+            val m = arr.optJSONObject(i) ?: continue
+            val kind = m.optString("kind", "modular")
+            val relX = m.optDouble("relX", 0.0).toFloat()
+            val relY = m.optDouble("relY", 0.0).toFloat()
+            val mw = m.optInt("width", 100)
+            val mh = m.optInt("height", 100)
+            // Scale from assembly center so disassembled positions match current scale
+            val designCx = designW / 2f
+            val designCy = designH / 2f
+            val memCx = relX + mw / 2f
+            val memCy = relY + mh / 2f
+            val newCx = designCx + (memCx - designCx) * sx
+            val newCy = designCy + (memCy - designCy) * sy
+            val newW = (mw * sx).toInt().coerceAtLeast(1)
+            val newH = (mh * sy).toInt().coerceAtLeast(1)
+            val absX = originX + newCx - newW / 2f
+            val absY = originY + newCy - newH / 2f
+            val id = if (kind == "gif") {
+                "gif_" + UUID.randomUUID().toString().take(8)
+            } else {
+                "mod_" + UUID.randomUUID().toString().take(8)
+            }
+            val cellSx = ((newW / cellWidth.coerceAtLeast(1f)).toInt()).coerceAtLeast(1).coerceAtMost(columns)
+            val cellSy = ((newH / cellHeight.coerceAtLeast(1f)).toInt()).coerceAtLeast(1).coerceAtMost(rows)
+            homeItems.add(
+                HomeItem(
+                    id = id,
+                    label = if (kind == "gif") "Imágenes & Gif's Animados" else "Módulo",
+                    screen = item.screen,
+                    cellX = 0,
+                    cellY = 0,
+                    spanX = cellSx,
+                    spanY = cellSy,
+                    isGifWidget = kind == "gif",
+                    isModularWidget = kind == "modular",
+                    modularFormula = m.optString("modularFormula", "\$df(hh:mm)\$"),
+                    modularFontPath = m.optString("modularFontPath", ""),
+                    modularColor1 = m.optInt("modularColor1", 0xFFFFFFFF.toInt()),
+                    modularColor2 = m.optInt("modularColor2", 0xFF00E5FF.toInt()),
+                    modularGradient = m.optBoolean("modularGradient", false),
+                    modularTextSizeSp = m.optDouble("modularTextSizeSp", 28.0).toFloat(),
+                    modularBlendStrength = m.optDouble("modularBlendStrength", 1.0).toFloat(),
+                    modularBlendCenter = m.optDouble("modularBlendCenter", 0.5).toFloat(),
+                    modularGradientVertical = m.optBoolean("modularGradientVertical", true),
+                    modularAlign = m.optInt("modularAlign", android.view.Gravity.CENTER),
+                    gifPath = m.optString("gifPath", ""),
+                    gifAspectMode = m.optString("gifAspectMode", "fit"),
+                    freePlacement = true,
+                    freeX = absX,
+                    freeY = absY,
+                    freeW = newW,
+                    freeH = newH,
+                    zOrder = baseZ + m.optInt("zOrder", i)
+                )
+            )
+        }
+        try { saveAllItems() } catch (_: Exception) {}
+        desktopNeedsFullRender = true
+        renderDesktop()
+        Toast.makeText(this, "Ensamble desarmado", Toast.LENGTH_SHORT).show()
+    }
+
     private fun placeGifWidgetAt(cellX: Int, cellY: Int, spanX: Int, spanY: Int, openPicker: Boolean) {
         val item = HomeItem(
             id = "gif_" + UUID.randomUUID().toString().take(8),
@@ -5862,6 +6703,10 @@ class HomeActivity : AppCompatActivity() {
         val label = when (type) {
             "gif" -> "Imágenes & Gif's Animados"
             "drawer" -> "Cajón"
+            "modular" -> "Widget modular"
+            "clock" -> "Reloj Romaster"
+            "assembly" -> AssembledModuleStore.get(this, pendingDragAssemblyId ?: "")?.name
+                ?: "Ensamble"
             else -> "Pila de Widgets"
         }
         val fake = AppInfo(
@@ -5879,6 +6724,7 @@ class HomeActivity : AppCompatActivity() {
             isWidgetStack = type == "stack",
             isGifWidget = type == "gif",
             isClockWidget = type == "clock",
+            isModularWidget = type == "modular",
             isDrawerShortcut = type == "drawer"
         )
         val shadowRect = gridRect(0, 0, pendingDragSpanX, pendingDragSpanY)
@@ -8237,6 +9083,705 @@ class HomeActivity : AppCompatActivity() {
         return wrap
     }
 
+    /**
+     * Modular formula widget (KWGT/KLWP-style `$df(...)`).
+     * Renders [HomeItem.modularFormula] with optional custom font and solid/gradient colors.
+     * Live-ticks once per second while attached; long-press opens the modular options menu.
+     */
+    private fun createModularWidgetView(item: HomeItem): View? {
+        val density = resources.displayMetrics.density
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+        val longTimeout = ViewConfiguration.getLongPressTimeout().toLong()
+        val triggers = gifReactionTriggers(item)
+        val needsTap = TriggerKind.TAP in triggers
+        val needsDouble = TriggerKind.DOUBLE_TAP in triggers
+        val needsSwipe = triggers.any {
+            it == TriggerKind.SWIPE_UP || it == TriggerKind.SWIPE_DOWN ||
+                it == TriggerKind.SWIPE_LEFT || it == TriggerKind.SWIPE_RIGHT
+        }
+        val doubleTimeout = ViewConfiguration.getDoubleTapTimeout().toLong()
+
+        val wrap = object : FrameLayout(this@HomeActivity) {
+            private var downX = 0f
+            private var downY = 0f
+            private var downTime = 0L
+            private var longPressArmed = false
+            private var dragStarted = false
+            private var lastTapUpTime = 0L
+            private var waitingSecondTap = false
+            private var pressGen = longPressGeneration
+            private val stillSlop = (touchSlop * 0.45f).coerceAtLeast(4f)
+            private val arm = Runnable {
+                if (pressGen != longPressGeneration) return@Runnable
+                if (resizingWidgetId != null) return@Runnable
+                if (draggingApp != null || isDrawerOpen || drawerGestureActive || pageSwipeActive) return@Runnable
+                if (suppressIconInteractions) return@Runnable
+                if (currentPopup != null || stackMenuView != null) return@Runnable
+                if (dragStarted) return@Runnable
+                longPressArmed = true
+                iconLongPressActive = true
+                waitingSecondTap = false
+                try { performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS) } catch (_: Exception) {}
+                animate().scaleX(1.04f).scaleY(1.04f).setDuration(100).start()
+                showModularOptionsMenu(item, this)
+            }
+
+            override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = ev.rawX; downY = ev.rawY
+                        downTime = android.os.SystemClock.elapsedRealtime()
+                        longPressArmed = false; dragStarted = false
+                        pressGen = longPressGeneration
+                        removeCallbacks(arm)
+                        if (resizingWidgetId == null && !isDrawerOpen && !pageSwipeActive && !drawerGestureActive) {
+                            postDelayed(arm, longTimeout)
+                        }
+                        return false
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = ev.rawX - downX
+                        val dy = ev.rawY - downY
+                        val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                        if (!longPressArmed && dist > stillSlop) {
+                            removeCallbacks(arm)
+                        }
+                        if (longPressArmed && !dragStarted && draggingApp == null && dist > touchSlop) {
+                            dragStarted = true
+                            dismissCurrentPopup()
+                            parent?.requestDisallowInterceptTouchEvent(true)
+                            startWidgetDrag(item, this, ev)
+                            return true
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        removeCallbacks(arm)
+                    }
+                }
+                return false
+            }
+
+            override fun onTouchEvent(ev: MotionEvent): Boolean {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = ev.rawX; downY = ev.rawY
+                        downTime = android.os.SystemClock.elapsedRealtime()
+                        longPressArmed = false; dragStarted = false
+                        pressGen = longPressGeneration
+                        removeCallbacks(arm)
+                        if (resizingWidgetId == null && !isDrawerOpen && !pageSwipeActive && !drawerGestureActive) {
+                            postDelayed(arm, longTimeout)
+                        }
+                        return true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = ev.rawX - downX
+                        val dy = ev.rawY - downY
+                        val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                        if (!longPressArmed && dist > stillSlop) {
+                            removeCallbacks(arm)
+                        }
+                        if (longPressArmed && !dragStarted && draggingApp == null && dist > touchSlop) {
+                            dragStarted = true
+                            dismissCurrentPopup()
+                            parent?.requestDisallowInterceptTouchEvent(true)
+                            startWidgetDrag(item, this, ev)
+                        }
+                        if (draggingHomeItem?.id == item.id) return true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        removeCallbacks(arm)
+                        if (draggingHomeItem?.id == item.id) return true
+                        if (longPressArmed && !dragStarted) {
+                            animate().scaleX(1f).scaleY(1f).setDuration(80).start()
+                            return true
+                        }
+                        val dist = hypot((ev.rawX - downX).toDouble(), (ev.rawY - downY).toDouble()).toFloat()
+                        val elapsed = android.os.SystemClock.elapsedRealtime() - downTime
+                        if (needsSwipe && dist > touchSlop * 1.5f && !dragStarted && !longPressArmed) {
+                            val adx = kotlin.math.abs(ev.rawX - downX)
+                            val ady = kotlin.math.abs(ev.rawY - downY)
+                            val trigger = when {
+                                ady > adx && (ev.rawY - downY) < 0 -> TriggerKind.SWIPE_UP
+                                ady > adx && (ev.rawY - downY) > 0 -> TriggerKind.SWIPE_DOWN
+                                adx >= ady && (ev.rawX - downX) < 0 -> TriggerKind.SWIPE_LEFT
+                                else -> TriggerKind.SWIPE_RIGHT
+                            }
+                            fireGifReaction(item, trigger, this)
+                            return true
+                        }
+                        if (!dragStarted && !longPressArmed && dist <= touchSlop * 1.5f && elapsed < longTimeout) {
+                            val now = android.os.SystemClock.elapsedRealtime()
+                            if (needsDouble && waitingSecondTap && now - lastTapUpTime <= doubleTimeout) {
+                                waitingSecondTap = false
+                                fireGifReaction(item, TriggerKind.DOUBLE_TAP, this)
+                            } else if (needsDouble) {
+                                waitingSecondTap = true
+                                lastTapUpTime = now
+                                postDelayed({
+                                    if (waitingSecondTap) {
+                                        waitingSecondTap = false
+                                        if (needsTap) fireGifReaction(item, TriggerKind.TAP, this)
+                                    }
+                                }, doubleTimeout)
+                            } else if (needsTap) {
+                                fireGifReaction(item, TriggerKind.TAP, this)
+                            }
+                        }
+                        longPressArmed = false
+                        animate().scaleX(1f).scaleY(1f).setDuration(80).start()
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        removeCallbacks(arm)
+                        longPressArmed = false
+                        dragStarted = false
+                        waitingSecondTap = false
+                        iconLongPressActive = false
+                        animate().scaleX(1f).scaleY(1f).setDuration(80).start()
+                    }
+                }
+                return true
+            }
+
+            override fun onAttachedToWindow() {
+                super.onAttachedToWindow()
+                (getTag(0x4D4F4455) as? Runnable)?.let { post(it) }
+            }
+
+            override fun onDetachedFromWindow() {
+                (getTag(0x4D4F4455) as? Runnable)?.let { removeCallbacks(it) }
+                super.onDetachedFromWindow()
+            }
+        }.apply {
+            tag = item.id
+            isClickable = true
+            isFocusable = true
+            // Clip large text the same way the editor preview does
+            clipChildren = true
+            clipToPadding = true
+            setTag(0x70F10001, true)
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+        }
+
+        val textView = TextView(this).apply {
+            gravity = android.view.Gravity.CENTER
+            maxLines = 12
+            includeFontPadding = false
+            // Padding on the host (wrap) instead; keep text tight for alignment
+            setPadding(0, 0, 0, 0)
+            // WRAP_CONTENT + layout_gravity: alignment moves the glyph block through
+            // the parent-space gradient (must match ModularWidgetEditorActivity)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.CENTER
+            )
+            tag = "modular_text"
+        }
+        wrap.setPadding((6 * density).toInt(), (4 * density).toInt(), (6 * density).toInt(), (4 * density).toInt())
+        wrap.addView(textView)
+
+        // ── Performance caches: avoid reloading font / rebuilding shader / relayout every tick ──
+        var cachedFontPath: String? = null
+        var cachedTypeface: android.graphics.Typeface? = null
+        var cachedAlign = Int.MIN_VALUE
+        var cachedSizeSp = Float.NaN
+        var cachedColor1 = 0
+        var cachedColor2 = 0
+        var cachedGradient = false
+        var cachedStrength = Float.NaN
+        var cachedCenter = Float.NaN
+        var cachedGradVert = true
+        var cachedShaderKey = ""
+        var lastRendered = ""
+        var lastHostW = 0
+        var lastHostH = 0
+        var styleVersion = 0
+        var evaluating = false
+
+        fun loadTypeface(path: String): android.graphics.Typeface {
+            if (path == cachedFontPath && cachedTypeface != null) return cachedTypeface!!
+            cachedFontPath = path
+            cachedTypeface = try {
+                if (path.isNotBlank() && File(path).exists()) {
+                    android.graphics.Typeface.createFromFile(path)
+                } else {
+                    android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+                }
+            } catch (_: Exception) {
+                android.graphics.Typeface.DEFAULT
+            }
+            return cachedTypeface!!
+        }
+
+        fun applyAlignIfNeeded(live: HomeItem) {
+            if (live.modularAlign == cachedAlign &&
+                textView.maxWidth == (wrap.width - wrap.paddingLeft - wrap.paddingRight).coerceAtLeast(1)
+            ) return
+            cachedAlign = live.modularAlign
+            val lp = textView.layoutParams as? FrameLayout.LayoutParams
+                ?: FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT
+                )
+            val alignChanged = lp.gravity != live.modularAlign
+            lp.width = FrameLayout.LayoutParams.WRAP_CONTENT
+            lp.height = FrameLayout.LayoutParams.WRAP_CONTENT
+            lp.gravity = live.modularAlign
+            if (alignChanged) textView.layoutParams = lp
+            val hAlign = when {
+                live.modularAlign and android.view.Gravity.START == android.view.Gravity.START ->
+                    android.view.Gravity.START
+                live.modularAlign and android.view.Gravity.END == android.view.Gravity.END ->
+                    android.view.Gravity.END
+                else -> android.view.Gravity.CENTER_HORIZONTAL
+            }
+            val g = hAlign or android.view.Gravity.CENTER_VERTICAL
+            if (textView.gravity != g) textView.gravity = g
+            val maxW = (wrap.width - wrap.paddingLeft - wrap.paddingRight).coerceAtLeast(1)
+            if (maxW > 1 && textView.maxWidth != maxW) textView.maxWidth = maxW
+        }
+
+        fun applyGradientIfNeeded(live: HomeItem) {
+            if (!live.modularGradient) {
+                if (cachedGradient || textView.paint.shader != null) {
+                    textView.paint.shader = null
+                    textView.setTextColor(live.modularColor1)
+                    cachedGradient = false
+                    cachedShaderKey = ""
+                } else if (cachedColor1 != live.modularColor1) {
+                    textView.setTextColor(live.modularColor1)
+                }
+                cachedColor1 = live.modularColor1
+                return
+            }
+            val pw = (wrap.width - wrap.paddingLeft - wrap.paddingRight).coerceAtLeast(1)
+            val ph = (wrap.height - wrap.paddingTop - wrap.paddingBottom).coerceAtLeast(1)
+            if (pw <= 1 || ph <= 1) return
+            val lx = textView.x
+            val ly = textView.y
+            val s = live.modularBlendStrength.coerceIn(0f, 1f)
+            val c = live.modularBlendCenter.coerceIn(0f, 1f)
+            // Key encodes everything that affects the shader
+            val key = "${live.modularColor1}|${live.modularColor2}|$s|$c|${live.modularGradientVertical}|$pw|$ph|${lx.toInt()}|${ly.toInt()}"
+            if (key == cachedShaderKey && textView.paint.shader != null) return
+            cachedShaderKey = key
+            cachedGradient = true
+            cachedColor1 = live.modularColor1
+            cachedColor2 = live.modularColor2
+            cachedStrength = s
+            cachedCenter = c
+            cachedGradVert = live.modularGradientVertical
+            val half = (s * 0.5f).coerceAtLeast(0.001f)
+            val p0 = (c - half).coerceIn(0f, 1f)
+            val p1 = (c + half).coerceIn(0f, 1f)
+            val positions = floatArrayOf(0f, p0, p1, 1f)
+            val colors = intArrayOf(
+                live.modularColor1, live.modularColor1,
+                live.modularColor2, live.modularColor2
+            )
+            val shader = if (live.modularGradientVertical) {
+                android.graphics.LinearGradient(
+                    0f, -ly, 0f, ph.toFloat() - ly, colors, positions,
+                    android.graphics.Shader.TileMode.CLAMP
+                )
+            } else {
+                android.graphics.LinearGradient(
+                    -lx, 0f, pw - lx, 0f, colors, positions,
+                    android.graphics.Shader.TileMode.CLAMP
+                )
+            }
+            textView.setTextColor(live.modularColor1)
+            textView.paint.shader = shader
+            textView.invalidate()
+        }
+
+        fun applyStyle(live: HomeItem, force: Boolean = false) {
+            textView.typeface = loadTypeface(live.modularFontPath)
+            val sizeSp = live.modularTextSizeSp.coerceIn(8f, 200f)
+            if (force || sizeSp != cachedSizeSp) {
+                cachedSizeSp = sizeSp
+                textView.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, sizeSp)
+                textView.scaleX = 1f
+                textView.scaleY = 1f
+            }
+            applyAlignIfNeeded(live)
+            // Gradient after layout so x/y are valid
+            textView.post { applyGradientIfNeeded(live) }
+        }
+
+        /** Lightweight tick: only re-evaluate formula text; style is applied only when dirty. */
+        fun refreshText(forceStyle: Boolean = false) {
+            val live = homeItems.find { it.id == item.id } ?: item
+            if (forceStyle) {
+                styleVersion++
+                cachedShaderKey = ""
+                cachedAlign = Int.MIN_VALUE
+                cachedSizeSp = Float.NaN
+                cachedFontPath = null
+            }
+            val formula = live.modularFormula.ifBlank { "\$df(hh:mm)\$" }
+            if (evaluating) return
+            evaluating = true
+            val ver = styleVersion
+            // Formula evaluation off the UI thread — only the result touches the TextView
+            lifecycleScope.launch(Dispatchers.Default) {
+                val rendered = try {
+                    FormulaEngine.evaluate(formula, applicationContext)
+                } catch (_: Exception) {
+                    formula
+                }.ifBlank { " " }
+                withContext(Dispatchers.Main) {
+                    evaluating = false
+                    if (!wrap.isAttachedToWindow) return@withContext
+                    val textChanged = rendered != lastRendered
+                    if (textChanged) {
+                        lastRendered = rendered
+                        // Keep previous shader during setText to avoid a solid-C1 flash
+                        val prevShader = textView.paint.shader
+                        textView.text = rendered
+                        if (live.modularGradient) {
+                            // setText can clear the shader on some devices — restore immediately
+                            if (textView.paint.shader == null && prevShader != null) {
+                                textView.paint.shader = prevShader
+                                textView.invalidate()
+                            }
+                            // Remap to current bounds without waiting a full frame
+                            applyGradientIfNeeded(live)
+                        }
+                    }
+                    if (forceStyle || cachedSizeSp.isNaN()) {
+                        applyStyle(live, force = true)
+                    } else if (textChanged && live.modularGradient) {
+                        // Digits may shift bounds — remap again after layout settles
+                        textView.post { applyGradientIfNeeded(live) }
+                    }
+                }
+            }
+        }
+
+        val tick = object : Runnable {
+            override fun run() {
+                if (!wrap.isAttachedToWindow) return
+                // Text-only update every second (no font reload / no layoutParams churn)
+                refreshText(forceStyle = false)
+                wrap.postDelayed(this, 1000L)
+            }
+        }
+        wrap.setTag(0x4D4F4455, tick)
+
+        // Only re-map gradient when the host actually changes size (not on every text layout)
+        wrap.addOnLayoutChangeListener { _, left, top, right, bottom, ol, ot, or, ob ->
+            val w = right - left
+            val h = bottom - top
+            if (w == lastHostW && h == lastHostH) return@addOnLayoutChangeListener
+            if (w <= 1 || h <= 1) return@addOnLayoutChangeListener
+            lastHostW = w
+            lastHostH = h
+            cachedShaderKey = ""
+            val live = homeItems.find { it.id == item.id } ?: item
+            applyAlignIfNeeded(live)
+            textView.post { applyGradientIfNeeded(live) }
+        }
+        wrap.post {
+            refreshText(forceStyle = true)
+            if (wrap.isAttachedToWindow) wrap.post(tick)
+        }
+        return wrap
+    }
+
+    /**
+     * Single host for an assembled modular+GIF group. Children scale from the
+     * geometric center when the host is resized; the whole unit drags together.
+     */
+    private fun createAssembledWidgetView(item: HomeItem): View? {
+        val density = resources.displayMetrics.density
+        val rootJson = try {
+            org.json.JSONObject(item.assemblyJson)
+        } catch (_: Exception) {
+            return null
+        }
+        val designW = rootJson.optInt("designW", 200).coerceAtLeast(1).toFloat()
+        val designH = rootJson.optInt("designH", 200).coerceAtLeast(1).toFloat()
+        val membersArr = rootJson.optJSONArray("members") ?: org.json.JSONArray()
+
+        data class AsmChild(
+            val kind: String,
+            val relX: Float,
+            val relY: Float,
+            val w: Float,
+            val h: Float,
+            val z: Int,
+            val view: View
+        )
+        val children = mutableListOf<AsmChild>()
+
+        for (i in 0 until membersArr.length()) {
+            val m = membersArr.optJSONObject(i) ?: continue
+            val kind = m.optString("kind", "modular")
+            val relX = m.optDouble("relX", 0.0).toFloat()
+            val relY = m.optDouble("relY", 0.0).toFloat()
+            val mw = m.optInt("width", 100).toFloat()
+            val mh = m.optInt("height", 100).toFloat()
+            val z = m.optInt("zOrder", i)
+            val child: View = if (kind == "gif") {
+                android.widget.ImageView(this).apply {
+                    scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+                    val path = m.optString("gifPath", "")
+                    if (path.isNotBlank()) {
+                        try {
+                            val f = File(path)
+                            if (f.exists()) {
+                                if (path.lowercase().endsWith(".gif")) {
+                                    val src = android.graphics.ImageDecoder.createSource(f)
+                                    val drawable = android.graphics.ImageDecoder.decodeDrawable(src)
+                                    setImageDrawable(drawable)
+                                    if (drawable is android.graphics.drawable.AnimatedImageDrawable) {
+                                        drawable.start()
+                                    }
+                                } else {
+                                    setImageBitmap(android.graphics.BitmapFactory.decodeFile(path))
+                                }
+                            }
+                        } catch (_: Exception) {}
+                    }
+                }
+            } else {
+                TextView(this).apply {
+                    includeFontPadding = false
+                    maxLines = 12
+                    gravity = m.optInt("modularAlign", android.view.Gravity.CENTER)
+                    val formula = m.optString("modularFormula", "\$df(hh:mm)\$")
+                    text = try {
+                        FormulaEngine.evaluate(formula, this@HomeActivity)
+                    } catch (_: Exception) {
+                        formula
+                    }
+                    val sizeSp = m.optDouble("modularTextSizeSp", 28.0).toFloat()
+                    setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, sizeSp)
+                    val fontPath = m.optString("modularFontPath", "")
+                    typeface = try {
+                        if (fontPath.isNotBlank() && File(fontPath).exists()) {
+                            android.graphics.Typeface.createFromFile(fontPath)
+                        } else {
+                            android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+                        }
+                    } catch (_: Exception) {
+                        android.graphics.Typeface.DEFAULT
+                    }
+                    val c1 = m.optInt("modularColor1", 0xFFFFFFFF.toInt())
+                    val c2 = m.optInt("modularColor2", 0xFF00E5FF.toInt())
+                    val useGrad = m.optBoolean("modularGradient", false)
+                    if (useGrad) {
+                        setTextColor(c1)
+                        // Gradient applied after layout with design-space mapping scaled
+                        post {
+                            val s = m.optDouble("modularBlendStrength", 1.0).toFloat().coerceIn(0f, 1f)
+                            val c = m.optDouble("modularBlendCenter", 0.5).toFloat().coerceIn(0f, 1f)
+                            val half = (s * 0.5f).coerceAtLeast(0.001f)
+                            val p0 = (c - half).coerceIn(0f, 1f)
+                            val p1 = (c + half).coerceIn(0f, 1f)
+                            val positions = floatArrayOf(0f, p0, p1, 1f)
+                            val colors = intArrayOf(c1, c1, c2, c2)
+                            val vertical = m.optBoolean("modularGradientVertical", true)
+                            val w = width.coerceAtLeast(1).toFloat()
+                            val h = height.coerceAtLeast(1).toFloat()
+                            paint.shader = if (vertical) {
+                                android.graphics.LinearGradient(
+                                    0f, 0f, 0f, h, colors, positions,
+                                    android.graphics.Shader.TileMode.CLAMP
+                                )
+                            } else {
+                                android.graphics.LinearGradient(
+                                    0f, 0f, w, 0f, colors, positions,
+                                    android.graphics.Shader.TileMode.CLAMP
+                                )
+                            }
+                            invalidate()
+                        }
+                    } else {
+                        setTextColor(c1)
+                    }
+                }
+            }
+            children.add(AsmChild(kind, relX, relY, mw, mh, z, child))
+        }
+        children.sortBy { it.z }
+
+        val wrap = object : FrameLayout(this@HomeActivity) {
+            private val touchSlop = ViewConfiguration.get(this@HomeActivity).scaledTouchSlop
+            private val longTimeout = ViewConfiguration.getLongPressTimeout().toLong()
+            private var downX = 0f
+            private var downY = 0f
+            private var longPressArmed = false
+            private var dragStarted = false
+            private var pressGen = longPressGeneration
+            private val arm = Runnable {
+                if (pressGen != longPressGeneration) return@Runnable
+                if (resizingWidgetId != null) return@Runnable
+                if (draggingApp != null || isDrawerOpen || drawerGestureActive || pageSwipeActive) return@Runnable
+                if (suppressIconInteractions) return@Runnable
+                if (currentPopup != null || stackMenuView != null) return@Runnable
+                if (dragStarted) return@Runnable
+                longPressArmed = true
+                iconLongPressActive = true
+                try { performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS) } catch (_: Exception) {}
+                animate().scaleX(1.03f).scaleY(1.03f).setDuration(100).start()
+                showAssembledOptionsMenu(item, this)
+            }
+
+            override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = ev.rawX; downY = ev.rawY
+                        longPressArmed = false; dragStarted = false
+                        pressGen = longPressGeneration
+                        removeCallbacks(arm)
+                        if (resizingWidgetId == null && !isDrawerOpen && !pageSwipeActive && !drawerGestureActive) {
+                            postDelayed(arm, longTimeout)
+                        }
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dist = hypot((ev.rawX - downX).toDouble(), (ev.rawY - downY).toDouble()).toFloat()
+                        if (!longPressArmed && dist > touchSlop * 0.45f) removeCallbacks(arm)
+                        if (longPressArmed && !dragStarted && dist > touchSlop) {
+                            dragStarted = true
+                            removeCallbacks(arm)
+                            animate().scaleX(1f).scaleY(1f).setDuration(80).start()
+                            val fake = AppInfo(
+                                packageName = "assembled",
+                                activityName = item.id,
+                                label = item.label.ifBlank { "Ensamble" },
+                                icon = null
+                            )
+                            startDesktopDrag(fake, item, this, ev)
+                            return true
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        removeCallbacks(arm)
+                        if (!longPressArmed) iconLongPressActive = false
+                        animate().scaleX(1f).scaleY(1f).setDuration(80).start()
+                    }
+                }
+                return longPressArmed || dragStarted
+            }
+
+            override fun onTouchEvent(ev: MotionEvent): Boolean {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = ev.rawX; downY = ev.rawY
+                        longPressArmed = false; dragStarted = false
+                        pressGen = longPressGeneration
+                        removeCallbacks(arm)
+                        postDelayed(arm, longTimeout)
+                        return true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dist = hypot((ev.rawX - downX).toDouble(), (ev.rawY - downY).toDouble()).toFloat()
+                        if (!longPressArmed && dist > touchSlop * 0.45f) removeCallbacks(arm)
+                        if (longPressArmed && !dragStarted && dist > touchSlop) {
+                            dragStarted = true
+                            removeCallbacks(arm)
+                            animate().scaleX(1f).scaleY(1f).setDuration(80).start()
+                            val fake = AppInfo(
+                                packageName = "assembled",
+                                activityName = item.id,
+                                label = item.label.ifBlank { "Ensamble" },
+                                icon = null
+                            )
+                            startDesktopDrag(fake, item, this, ev)
+                        }
+                        return true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        removeCallbacks(arm)
+                        longPressArmed = false
+                        dragStarted = false
+                        iconLongPressActive = false
+                        animate().scaleX(1f).scaleY(1f).setDuration(80).start()
+                        return true
+                    }
+                }
+                return true
+            }
+        }.apply {
+            tag = item.id
+            setTag(0x70F10001, true) // widget unlock animation (not icon bounce)
+            clipChildren = true
+            clipToPadding = true
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            isClickable = true
+            isFocusable = true
+        }
+
+        fun layoutChildren() {
+            val live = homeItems.find { it.id == item.id } ?: item
+            val hostW = wrap.width.coerceAtLeast(1).toFloat()
+            val hostH = wrap.height.coerceAtLeast(1).toFloat()
+            val sx = hostW / designW
+            val sy = hostH / designH
+            val designCx = designW / 2f
+            val designCy = designH / 2f
+            val hostCx = hostW / 2f
+            val hostCy = hostH / 2f
+            for (ch in children) {
+                val memCx = ch.relX + ch.w / 2f
+                val memCy = ch.relY + ch.h / 2f
+                val newCx = hostCx + (memCx - designCx) * sx
+                val newCy = hostCy + (memCy - designCy) * sy
+                val newW = (ch.w * sx).toInt().coerceAtLeast(1)
+                val newH = (ch.h * sy).toInt().coerceAtLeast(1)
+                val left = (newCx - newW / 2f).toInt()
+                val top = (newCy - newH / 2f).toInt()
+                val lp = ch.view.layoutParams as? FrameLayout.LayoutParams
+                    ?: FrameLayout.LayoutParams(newW, newH)
+                lp.width = newW
+                lp.height = newH
+                lp.leftMargin = left
+                lp.topMargin = top
+                lp.gravity = Gravity.TOP or Gravity.START
+                ch.view.layoutParams = lp
+                // Scale text size proportionally for modular children
+                if (ch.view is TextView && ch.kind == "modular") {
+                    // Keep absolute sp from design; only position/size of box scales
+                    // (matches "like a single image" for layout, text stays legible)
+                }
+            }
+        }
+
+        for (ch in children) {
+            wrap.addView(
+                ch.view,
+                FrameLayout.LayoutParams(ch.w.toInt().coerceAtLeast(1), ch.h.toInt().coerceAtLeast(1))
+            )
+        }
+        wrap.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> layoutChildren() }
+        wrap.post { layoutChildren() }
+
+        // Light 1s tick for modular formula text inside the assembly
+        val tick = object : Runnable {
+            override fun run() {
+                if (!wrap.isAttachedToWindow) return
+                for (i in 0 until membersArr.length()) {
+                    val m = membersArr.optJSONObject(i) ?: continue
+                    if (m.optString("kind", "modular") != "modular") continue
+                    val formula = m.optString("modularFormula", "\$df(hh:mm)\$")
+                    val rendered = try {
+                        FormulaEngine.evaluate(formula, this@HomeActivity)
+                    } catch (_: Exception) {
+                        formula
+                    }
+                    val child = children.getOrNull(i)?.view as? TextView ?: continue
+                    if (child.text?.toString() != rendered) child.text = rendered
+                }
+                wrap.postDelayed(this, 1000L)
+            }
+        }
+        wrap.setTag(0x41534D54, tick)
+        wrap.post { if (wrap.isAttachedToWindow) wrap.post(tick) }
+        return wrap
+    }
 
     private fun createGifWidgetView(item: HomeItem): View? {
         val density = resources.displayMetrics.density
@@ -8775,6 +10320,40 @@ class HomeActivity : AppCompatActivity() {
         } catch (_: Exception) { null }
     }
 
+    /**
+     * Smart placement for floating menus: prefers the side (above/below, left/right)
+     * with more free space so the full panel stays on screen.
+     * Returns left/top margins relative to [binding.homeRoot].
+     */
+    private fun smartMenuMargins(anchor: View, menuW: Int, menuH: Int): Pair<Int, Int> {
+        val density = resources.displayMetrics.density
+        val gap = (4 * density).toInt()
+        val pad = 8
+        val loc = IntArray(2)
+        anchor.getLocationOnScreen(loc)
+        val rootLoc = IntArray(2)
+        binding.homeRoot.getLocationOnScreen(rootLoc)
+        val rootW = binding.homeRoot.width.coerceAtLeast(1)
+        val rootH = binding.homeRoot.height.coerceAtLeast(1)
+        val ax = loc[0] - rootLoc[0]
+        val ay = loc[1] - rootLoc[1]
+        val spaceBelow = rootH - (ay + anchor.height)
+        val spaceAbove = ay
+        val preferBelow = spaceBelow >= menuH + gap || spaceBelow >= spaceAbove
+        var top = if (preferBelow) {
+            ay + anchor.height + gap
+        } else {
+            ay - menuH - gap
+        }
+        // Horizontal: align to anchor start, shift left if overflow
+        var left = ax
+        if (left + menuW > rootW - pad) left = rootW - menuW - pad
+        if (left < pad) left = pad
+        if (top + menuH > rootH - pad) top = rootH - menuH - pad
+        if (top < pad) top = pad
+        return left to top
+    }
+
     /** Horizontal icon + label row for custom floating menus. */
     private fun menuIconRow(
         parent: LinearLayout,
@@ -8858,6 +10437,13 @@ class HomeActivity : AppCompatActivity() {
             desktopNeedsFullRender = true
             renderDesktop()
         }
+        panel.measure(
+            View.MeasureSpec.makeMeasureSpec((240 * density).toInt(), View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val mw = panel.measuredWidth.coerceAtLeast((160 * density).toInt())
+        val mh = panel.measuredHeight
+        val (ml, mt) = smartMenuMargins(anchor, mw, mh)
         val overlay = FrameLayout(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -8871,20 +10457,170 @@ class HomeActivity : AppCompatActivity() {
             }
             elevation = 80f * density
         }
-        val loc = IntArray(2)
-        anchor.getLocationOnScreen(loc)
-        val rootLoc = IntArray(2)
-        binding.homeRoot.getLocationOnScreen(rootLoc)
         val lp = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT
         )
-        lp.leftMargin = (loc[0] - rootLoc[0]).coerceAtLeast(8)
-        lp.topMargin = (loc[1] - rootLoc[1] + anchor.height + (4 * density).toInt()).coerceAtLeast(8)
+        lp.leftMargin = ml
+        lp.topMargin = mt
         overlay.addView(panel, lp)
         binding.homeRoot.addView(overlay)
         stackMenuView = overlay
         // Allow drag-to-move while menu is open (same as stack/gif)
+        iconLongPressActive = true
+    }
+
+    private fun showAssembledOptionsMenu(item: HomeItem, anchor: View) {
+        dismissCurrentPopup()
+        iconLongPressActive = true
+        suppressEmptyLongPress = true
+        val density = resources.displayMetrics.density
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((4 * density).toInt(), (6 * density).toInt(), (4 * density).toInt(), (6 * density).toInt())
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 12f * density
+                setColor(0xEE1A1A1A.toInt())
+            }
+            elevation = 24f * density
+        }
+        menuIconRow(panel, R.drawable.icon_disassemble_module, "Desensamblar") {
+            dismissCurrentPopup()
+            iconLongPressActive = false
+            disassembleModule(item)
+        }
+        menuIconRow(panel, R.drawable.icon_rescale, "Redimensionar") { postShowWidgetResize(item) }
+        menuIconRow(panel, R.drawable.icon_location_mode, "Modo de ubicación") { showPlacementModeDialog(item) }
+        menuIconRow(panel, R.drawable.icon_bring_to_front, "Traer al Frente") {
+            item.zOrder = (homeItems.maxOfOrNull { it.zOrder } ?: 0) + 1
+            try { saveAllItems() } catch (_: Exception) {}
+            desktopNeedsFullRender = true
+            renderDesktop()
+        }
+        menuIconRow(panel, R.drawable.icon_throw_to_bottom, "Mover al Fondo") {
+            item.zOrder = (homeItems.minOfOrNull { it.zOrder } ?: 0) - 1
+            try { saveAllItems() } catch (_: Exception) {}
+            desktopNeedsFullRender = true
+            renderDesktop()
+        }
+        menuIconRow(panel, R.drawable.icon_ic_layer_order, "Icons Layer") {
+            showIconsLayerDialog(item)
+        }
+        menuIconRow(panel, R.drawable.icon_delete, "Quitar") {
+            homeItems.removeAll { it.id == item.id }
+            try { saveAllItems() } catch (_: Exception) {}
+            desktopNeedsFullRender = true
+            renderDesktop()
+        }
+        panel.measure(
+            View.MeasureSpec.makeMeasureSpec((240 * density).toInt(), View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val mw = panel.measuredWidth.coerceAtLeast((160 * density).toInt())
+        val mh = panel.measuredHeight
+        val (ml, mt) = smartMenuMargins(anchor, mw, mh)
+        val overlay = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(0x00000000)
+            isClickable = true
+            setOnClickListener {
+                dismissCurrentPopup()
+                iconLongPressActive = false
+            }
+            elevation = 80f * density
+        }
+        val lp = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        )
+        lp.leftMargin = ml
+        lp.topMargin = mt
+        overlay.addView(panel, lp)
+        binding.homeRoot.addView(overlay)
+        stackMenuView = overlay
+        iconLongPressActive = true
+    }
+
+    private fun showModularOptionsMenu(item: HomeItem, anchor: View) {
+        dismissCurrentPopup()
+        iconLongPressActive = true
+        suppressEmptyLongPress = true
+        val density = resources.displayMetrics.density
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((4 * density).toInt(), (6 * density).toInt(), (4 * density).toInt(), (6 * density).toInt())
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 12f * density
+                setColor(0xEE1A1A1A.toInt())
+            }
+            elevation = 24f * density
+        }
+        menuIconRow(panel, R.drawable.icon_edit, "Editar Módulo") {
+            dismissCurrentPopup()
+            iconLongPressActive = false
+            openModularEditor(item)
+        }
+        menuIconRow(panel, R.drawable.icon_assemble_module, "Ensamblar módulos") {
+            dismissCurrentPopup()
+            iconLongPressActive = false
+            showAssembleModulesDialog(preselectId = item.id)
+        }
+        menuIconRow(panel, R.drawable.icon_rescale, "Redimensionar") { postShowWidgetResize(item) }
+        menuIconRow(panel, R.drawable.icon_location_mode, "Modo de ubicación") { showPlacementModeDialog(item) }
+        menuIconRow(panel, R.drawable.icon_reactions, "Reacciones") { openReactionEditor(item) }
+        menuIconRow(panel, R.drawable.icon_bring_to_front, "Traer al Frente") {
+            item.zOrder = (homeItems.maxOfOrNull { it.zOrder } ?: 0) + 1
+            try { saveAllItems() } catch (_: Exception) {}
+            desktopNeedsFullRender = true
+            renderDesktop()
+        }
+        menuIconRow(panel, R.drawable.icon_throw_to_bottom, "Mover al Fondo") {
+            item.zOrder = (homeItems.minOfOrNull { it.zOrder } ?: 0) - 1
+            try { saveAllItems() } catch (_: Exception) {}
+            desktopNeedsFullRender = true
+            renderDesktop()
+        }
+        menuIconRow(panel, R.drawable.icon_ic_layer_order, "Icons Layer") {
+            showIconsLayerDialog(item)
+        }
+        menuIconRow(panel, R.drawable.icon_delete, "Quitar") {
+            homeItems.removeAll { it.id == item.id }
+            try { saveAllItems() } catch (_: Exception) {}
+            desktopNeedsFullRender = true
+            renderDesktop()
+        }
+        panel.measure(
+            View.MeasureSpec.makeMeasureSpec((240 * density).toInt(), View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val mw = panel.measuredWidth.coerceAtLeast((160 * density).toInt())
+        val mh = panel.measuredHeight
+        val (ml, mt) = smartMenuMargins(anchor, mw, mh)
+        val overlay = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(0x00000000)
+            isClickable = true
+            setOnClickListener {
+                dismissCurrentPopup()
+                iconLongPressActive = false
+            }
+            elevation = 80f * density
+        }
+        val lp = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        )
+        lp.leftMargin = ml
+        lp.topMargin = mt
+        overlay.addView(panel, lp)
+        binding.homeRoot.addView(overlay)
+        stackMenuView = overlay
         iconLongPressActive = true
     }
 
@@ -8903,6 +10639,10 @@ class HomeActivity : AppCompatActivity() {
         }
         menuIconRow(card, R.drawable.icon_rescale, "Redimensionar") { postShowWidgetResize(item) }
         menuIconRow(card, R.drawable.icon_location_mode, "Modo de ubicación") { showPlacementModeDialog(item) }
+        menuIconRow(card, R.drawable.icon_assemble_module, "Ensamblar módulos") {
+            dismissStackMenu()
+            showAssembleModulesDialog(preselectId = item.id)
+        }
         menuIconRow(card, R.drawable.icon_edit, "Cargar imagen / GIF") { openGifFilePicker(item) }
         menuIconRow(card, R.drawable.icon_reactions, "Reacciones") { openReactionEditor(item) }
         menuIconRow(card, R.drawable.icon_free_position, "Aspect Mode") { showGifAspectModeDialog(item) }
@@ -8924,19 +10664,10 @@ class HomeActivity : AppCompatActivity() {
         )
         val mw = card.measuredWidth.coerceAtLeast((180 * density).toInt())
         val mh = card.measuredHeight
-        val loc = IntArray(2)
-        anchor.getLocationOnScreen(loc)
-        val rootLoc = IntArray(2)
-        binding.homeRoot.getLocationOnScreen(rootLoc)
-        var x = (loc[0] - rootLoc[0] + anchor.width - mw).toFloat()
-        var y = (loc[1] - rootLoc[1] + anchor.height / 3).toFloat()
-        val maxX = (binding.homeRoot.width - mw - 8).toFloat().coerceAtLeast(8f)
-        val maxY = (binding.homeRoot.height - mh - 8).toFloat().coerceAtLeast(8f)
-        x = x.coerceIn(8f, maxX)
-        y = y.coerceIn(8f, maxY)
+        val (ml, mt) = smartMenuMargins(anchor, mw, mh)
         val lp = FrameLayout.LayoutParams(mw, FrameLayout.LayoutParams.WRAP_CONTENT)
-        card.x = x
-        card.y = y
+        card.x = ml.toFloat()
+        card.y = mt.toFloat()
         card.isClickable = true
         binding.homeRoot.addView(card, lp)
         stackMenuView = card
@@ -8992,89 +10723,72 @@ class HomeActivity : AppCompatActivity() {
             showClockOptionsMenu(item, anchor)
             return
         }
-        val popup = PopupMenu(this, anchor, Gravity.END)
-        popup.menu.add(0, 1, 0, "Redimensionar").icon = menuIcon(R.drawable.icon_rescale)
-        popup.menu.add(0, 7, 1, "Modo de ubicación").icon = menuIcon(R.drawable.icon_location_mode)
-        popup.menu.add(0, 3, 2, "Reintentar / actualizar").icon = menuIcon(R.drawable.icon_edit)
+        if (item.isModularWidget) {
+            showModularOptionsMenu(item, anchor)
+            return
+        }
+        if (item.isAssembledWidget) {
+            showAssembledOptionsMenu(item, anchor)
+            return
+        }
+        // Custom floating menu (system PopupMenu truncates labels and positions poorly)
+        showAppWidgetOptionsMenu(item, anchor)
+    }
+
+    private fun showAppWidgetOptionsMenu(item: HomeItem, anchor: View) {
+        dismissCurrentPopup()
+        iconLongPressActive = true
+        suppressEmptyLongPress = true
+        val density = resources.displayMetrics.density
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((4 * density).toInt(), (6 * density).toInt(), (4 * density).toInt(), (6 * density).toInt())
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 12f * density
+                setColor(0xEE1A1A1A.toInt())
+            }
+            elevation = 24f * density
+        }
+        menuIconRow(panel, R.drawable.icon_rescale, "Redimensionar") { postShowWidgetResize(item) }
+        menuIconRow(panel, R.drawable.icon_location_mode, "Modo de ubicación") { showPlacementModeDialog(item) }
+        menuIconRow(panel, R.drawable.icon_edit, "Reintentar / actualizar") { rebindWidgetFromPlaceholder(item) }
         val info = try {
             if (item.appWidgetId >= 0) appWidgetManager.getAppWidgetInfo(item.appWidgetId) else null
         } catch (_: Exception) { null }
         if (info?.configure != null) {
-            popup.menu.add(0, 4, 2, "Configurar widget").icon = menuIcon(R.drawable.icon_edit)
-        }
-        popup.menu.add(0, 5, 3, "Traer al Frente").icon = menuIcon(R.drawable.icon_bring_to_front)
-        popup.menu.add(0, 6, 4, "Mover al Fondo").icon = menuIcon(R.drawable.icon_throw_to_bottom)
-        popup.menu.add(0, 8, 5, "Icons Layer").icon = menuIcon(R.drawable.icon_ic_layer_order)
-        popup.menu.add(0, 2, 6, "Quitar").icon = menuIcon(R.drawable.icon_delete)
-        enablePopupIcons(popup)
-        popup.setOnMenuItemClickListener { mi ->
-            when (mi.itemId) {
-                1 -> {
-                    iconLongPressActive = false
-                    postShowWidgetResize(item)
-                }
-                7 -> {
-                    iconLongPressActive = false
-                    showPlacementModeDialog(item)
-                }
-                3 -> {
-                    iconLongPressActive = false
-                    rebindWidgetFromPlaceholder(item)
-                }
-                4 -> {
-                    iconLongPressActive = false
-                    try {
-                        val i = Intent(AppWidgetManager.ACTION_APPWIDGET_CONFIGURE).apply {
-                            component = info!!.configure
-                            putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, item.appWidgetId)
-                        }
-                        pendingBindWidgetId = item.appWidgetId
-                        pendingWidgetInfo = info
-                        pendingWidgetSpanX = item.spanX.coerceAtLeast(1)
-                        pendingWidgetSpanY = item.spanY.coerceAtLeast(1)
-                        configureWidgetLauncher.launch(i)
-                    } catch (e: Exception) {
-                        FileLogger.e("WidgetBind", "launch configure from menu failed", e)
-                        Toast.makeText(this, "No se pudo abrir la configuración", Toast.LENGTH_SHORT).show()
+            menuIconRow(panel, R.drawable.icon_edit, "Configurar widget") {
+                try {
+                    val i = Intent(AppWidgetManager.ACTION_APPWIDGET_CONFIGURE).apply {
+                        component = info.configure
+                        putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, item.appWidgetId)
                     }
-                }
-                5 -> {
-                    iconLongPressActive = false
-                    bringWidgetToFront(item)
-                }
-                6 -> {
-                    iconLongPressActive = false
-                    sendWidgetToBack(item)
-                }
-                8 -> {
-                    iconLongPressActive = false
-                    showIconsLayerDialog(item)
-                }
-                2 -> {
-                    iconLongPressActive = false
-                    homeItems.removeAll { it.id == item.id }
-                    if (item.appWidgetId >= 0) {
-                        widgetHostViews.remove(item.appWidgetId)
-                        try { appWidgetHost.deleteAppWidgetId(item.appWidgetId) } catch (_: Exception) {}
-                    }
-                    saveAllItems()
-                    clearWidgetResize()
-                    renderDesktop()
+                    pendingBindWidgetId = item.appWidgetId
+                    pendingWidgetInfo = info
+                    pendingWidgetSpanX = item.spanX.coerceAtLeast(1)
+                    pendingWidgetSpanY = item.spanY.coerceAtLeast(1)
+                    configureWidgetLauncher.launch(i)
+                } catch (e: Exception) {
+                    FileLogger.e("WidgetBind", "launch configure from menu failed", e)
+                    Toast.makeText(this, "No se pudo abrir la configuración", Toast.LENGTH_SHORT).show()
                 }
             }
-            true
         }
-        popup.setOnDismissListener {
-            if (draggingApp == null) {
-                anchor.animate().scaleX(1f).scaleY(1f).setDuration(100).start()
-                if (draggingApp == null) {
-                    iconLongPressActive = false
-                }
+        menuIconRow(panel, R.drawable.icon_bring_to_front, "Traer al Frente") { bringWidgetToFront(item) }
+        menuIconRow(panel, R.drawable.icon_throw_to_bottom, "Mover al Fondo") { sendWidgetToBack(item) }
+        menuIconRow(panel, R.drawable.icon_ic_layer_order, "Icons Layer") { showIconsLayerDialog(item) }
+        menuIconRow(panel, R.drawable.icon_delete, "Quitar") {
+            homeItems.removeAll { it.id == item.id }
+            if (item.appWidgetId >= 0) {
+                widgetHostViews.remove(item.appWidgetId)
+                try { appWidgetHost.deleteAppWidgetId(item.appWidgetId) } catch (_: Exception) {}
             }
-            if (currentPopup == popup) currentPopup = null
+            try { saveAllItems() } catch (_: Exception) {}
+            clearWidgetResize()
+            desktopNeedsFullRender = true
+            renderDesktop()
         }
-        currentPopup = popup
-        popup.show()
+        showFloatingMenuNear(panel, anchor)
+        iconLongPressActive = true
     }
 
 
@@ -9490,26 +11204,17 @@ class HomeActivity : AppCompatActivity() {
             renderDesktop()
         }
 
-        // Measure then place near the stack, within the screen
+        // Measure then place near the stack, preferring the side with more free space
         card.measure(
             View.MeasureSpec.makeMeasureSpec((220 * density).toInt(), View.MeasureSpec.AT_MOST),
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
         )
         val mw = card.measuredWidth.coerceAtLeast((160 * density).toInt())
         val mh = card.measuredHeight
-        val loc = IntArray(2)
-        anchor.getLocationOnScreen(loc)
-        val rootLoc = IntArray(2)
-        binding.homeRoot.getLocationOnScreen(rootLoc)
-        var x = (loc[0] - rootLoc[0] + anchor.width - mw).toFloat()
-        var y = (loc[1] - rootLoc[1] + anchor.height / 3).toFloat()
-        val maxX = (binding.homeRoot.width - mw - 8).toFloat().coerceAtLeast(8f)
-        val maxY = (binding.homeRoot.height - mh - 8).toFloat().coerceAtLeast(8f)
-        x = x.coerceIn(8f, maxX)
-        y = y.coerceIn(8f, maxY)
+        val (ml, mt) = smartMenuMargins(anchor, mw, mh)
         val lp = FrameLayout.LayoutParams(mw, FrameLayout.LayoutParams.WRAP_CONTENT)
-        card.x = x
-        card.y = y
+        card.x = ml.toFloat()
+        card.y = mt.toFloat()
         // Don't steal the active finger — menu is display-only until tapped with a new touch
         card.isClickable = true
         binding.homeRoot.addView(card, lp)
@@ -10105,6 +11810,16 @@ class HomeActivity : AppCompatActivity() {
 
     private fun isDesktopWidget(child: View): Boolean {
         if (child.getTag(0x70F10001) == true) return true
+        // Tag string set on Romaster modular / gif / clock / assembled hosts
+        val t = child.tag
+        if (t is String) {
+            if (t.startsWith("mod_") || t.startsWith("gif_") || t.startsWith("clock_") ||
+                t.startsWith("asm_") || t.startsWith("stack_")
+            ) return true
+            // HomeItem.id is stored as tag on most custom widgets
+            val item = homeItems.find { it.id == t }
+            if (item != null && item.isAnyWidget) return true
+        }
         if (child is ViewGroup) {
             for (j in 0 until child.childCount) {
                 if (child.getChildAt(j) is AppWidgetHostView) return true
@@ -11175,15 +12890,35 @@ class HomeActivity : AppCompatActivity() {
         try {
             when (mode) {
                 "bounce" -> {
-                    view.scaleX = 1.22f
-                    view.scaleY = 1.22f
+                    // Press-in (zoom out) then light bounce toward the user, settle to 1×.
+                    // Distinct from the unlock animation (which starts oversized).
+                    view.pivotX = view.width / 2f
+                    view.pivotY = view.height / 2f
                     view.alpha = 1f
+                    view.scaleX = 1f
+                    view.scaleY = 1f
                     view.animate()
-                        .scaleX(1f)
-                        .scaleY(1f)
-                        .setDuration(720)
-                        .setInterpolator(android.view.animation.BounceInterpolator())
-                        .withEndAction { end() }
+                        .scaleX(0.88f)
+                        .scaleY(0.88f)
+                        .setDuration(90)
+                        .setInterpolator(android.view.animation.DecelerateInterpolator())
+                        .withEndAction {
+                            view.animate()
+                                .scaleX(1.06f)
+                                .scaleY(1.06f)
+                                .setDuration(150)
+                                .setInterpolator(OvershootInterpolator(2.4f))
+                                .withEndAction {
+                                    view.animate()
+                                        .scaleX(1f)
+                                        .scaleY(1f)
+                                        .setDuration(110)
+                                        .setInterpolator(android.view.animation.DecelerateInterpolator())
+                                        .withEndAction { end() }
+                                        .start()
+                                }
+                                .start()
+                        }
                         .start()
                 }
                 "zoom" -> {
@@ -11560,12 +13295,25 @@ class HomeActivity : AppCompatActivity() {
         anchor.getLocationOnScreen(loc)
         val hostLoc = IntArray(2)
         host.getLocationOnScreen(hostLoc)
-        var x = (loc[0] - hostLoc[0]).toFloat()
-        var y = (loc[1] - hostLoc[1] + anchor.height + (4 * density).toInt()).toFloat()
-        val maxX = (host.width - mw - 8).toFloat().coerceAtLeast(8f)
-        val maxY = (host.height - mh - 8).toFloat().coerceAtLeast(8f)
-        x = x.coerceIn(8f, maxX)
-        y = y.coerceIn(8f, maxY)
+        val gap = (4 * density).toInt()
+        val pad = 8
+        val ax = loc[0] - hostLoc[0]
+        val ay = loc[1] - hostLoc[1]
+        val hostW = host.width.coerceAtLeast(1)
+        val hostH = host.height.coerceAtLeast(1)
+        val spaceBelow = hostH - (ay + anchor.height)
+        val spaceAbove = ay
+        val preferBelow = spaceBelow >= mh + gap || spaceBelow >= spaceAbove
+        var y = if (preferBelow) {
+            (ay + anchor.height + gap).toFloat()
+        } else {
+            (ay - mh - gap).toFloat()
+        }
+        var x = ax.toFloat()
+        val maxX = (hostW - mw - pad).toFloat().coerceAtLeast(pad.toFloat())
+        val maxY = (hostH - mh - pad).toFloat().coerceAtLeast(pad.toFloat())
+        x = x.coerceIn(pad.toFloat(), maxX)
+        y = y.coerceIn(pad.toFloat(), maxY)
         // Panel itself needs elevation so it paints above the folder card (sibling elevation)
         panel.elevation = 40f * density
         panel.translationZ = 40f * density
