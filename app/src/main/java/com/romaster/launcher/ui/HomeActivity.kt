@@ -1163,11 +1163,21 @@ class HomeActivity : AppCompatActivity() {
             isFocusable = true
         }
 
-        val image = ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(iconSize, iconSize)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            setImageDrawable(badgedAppIcon(app, iconSize) ?: safeIcon(app.icon))
-            elevation = 2 * density
+        val badgeCount = try {
+            if (prefs.badgesEnabled) com.romaster.launcher.data.BadgeStore.get(app.packageName) else 0
+        } catch (_: Exception) { 0 }
+        val iconFrame = BadgeOverlay.buildFrame(
+            this,
+            scaledAppIcon(app, iconSize) ?: safeIcon(app.icon),
+            iconSize,
+            badgeCount,
+            prefs
+        ).apply {
+            // Keep LinearLayout vertical stacking; frame may be slightly larger than iconSize
+            layoutParams = LinearLayout.LayoutParams(
+                BadgeOverlay.frameSize(iconSize, prefs, badgeCount > 0),
+                BadgeOverlay.frameSize(iconSize, prefs, badgeCount > 0)
+            )
         }
         val label = TextView(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, labelHeight)
@@ -1178,7 +1188,9 @@ class HomeActivity : AppCompatActivity() {
             maxLines = 2
             setShadowLayer(2f, 0f, 1f, 0x80000000.toInt())
         }
-        root.addView(image)
+        root.clipChildren = false
+        root.clipToPadding = false
+        root.addView(iconFrame)
         root.addView(label)
 
         var downX = 0f
@@ -1345,6 +1357,7 @@ class HomeActivity : AppCompatActivity() {
         binding.appsGrid.isVerticalScrollBarEnabled = false
         binding.appsGrid.overScrollMode = View.OVER_SCROLL_NEVER
         binding.appsGrid.clipToPadding = false
+        binding.appsGrid.clipChildren = false
         // Drawer scroll smoothness (Nova-style recycled pool)
         binding.appsGrid.setHasFixedSize(true)
         binding.appsGrid.setItemViewCacheSize(28)
@@ -3904,6 +3917,11 @@ class HomeActivity : AppCompatActivity() {
                 )
             }
         } else if (existingItem != null) {
+            // Leaving the dock (or moving on desktop): never restore to dock after a successful drop
+            existingItem.isDock = false
+            existingItem.screen = currentPage
+            dockItems.removeAll { it.id == existingItem.id }
+            pendingDockRestore = null
             val occupant = homeItems.find {
                 it.screen == currentPage && it.cellX == cellX && it.cellY == cellY && it.id != existingItem.id
             }
@@ -3912,9 +3930,12 @@ class HomeActivity : AppCompatActivity() {
             } else {
                 existingItem.cellX = cellX
                 existingItem.cellY = cellY
-                existingItem.screen = currentPage
+                if (homeItems.none { it.id == existingItem.id }) {
+                    homeItems.add(existingItem)
+                }
                 saveAllItems()
             }
+            try { renderDock() } catch (_: Exception) {}
         } else {
             // New shortcut from drawer / dock
             val occupant = homeItems.find {
@@ -4100,7 +4121,10 @@ class HomeActivity : AppCompatActivity() {
                 folderMembers = previewMembers.toMutableList()
             )
             val icon = createFolderPreviewDrawable(fakeFolder, size)
-            groupRows += AppIconAdapter.Row.Group(g.id, displayName, icon, isSmart = g.isSmart)
+            val badgeCount = folderAppsWithBadgesCount(g.members)
+            groupRows += AppIconAdapter.Row.Group(
+                g.id, displayName, icon, isSmart = g.isSmart, badgeCount = badgeCount
+            )
         }
         val visible = visibleApps.filter {
             "${it.packageName}/${it.activityName}" !in groupedKeys
@@ -4476,17 +4500,24 @@ class HomeActivity : AppCompatActivity() {
             val app = allApps.find {
                 it.packageName == item.packageName && it.activityName == item.activityName
             } ?: continue
-            val iv = ImageView(this).apply {
-                layoutParams = LinearLayout.LayoutParams(iconPx, iconPx).apply {
-                    val gap = (prefs.dockIconGapDp * density).toInt()
+            val dockBadge = try {
+                if (prefs.badgesEnabled) com.romaster.launcher.data.BadgeStore.get(app.packageName) else 0
+            } catch (_: Exception) { 0 }
+            val gap = (prefs.dockIconGapDp * density).toInt()
+            val iv = BadgeOverlay.buildFrame(
+                this,
+                scaledAppIcon(app, iconPx) ?: safeIcon(app.icon),
+                iconPx,
+                dockBadge,
+                prefs
+            ).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    BadgeOverlay.frameSize(iconPx, prefs, dockBadge > 0),
+                    BadgeOverlay.frameSize(iconPx, prefs, dockBadge > 0)
+                ).apply {
                     marginStart = gap
                     marginEnd = gap
                 }
-                minimumWidth = iconPx
-                minimumHeight = iconPx
-                scaleType = ImageView.ScaleType.FIT_CENTER
-                setImageDrawable(badgedAppIcon(app, iconPx) ?: safeIcon(app.icon))
-                // Avoid residual scale from previous page animation
                 scaleX = 1f
                 scaleY = 1f
                 alpha = 1f
@@ -4494,9 +4525,10 @@ class HomeActivity : AppCompatActivity() {
                 setOnClickListener {
                     if (draggingApp == null) launchAppAnimated(app, this)
                 }
-                // Long-press drag out of dock → desktop
                 setOnTouchListener(dockIconTouchListener(app, item, this))
             }
+            pageView.clipChildren = false
+            pageView.clipToPadding = false
             pageView.addView(iv)
         }
         return pageView
@@ -11627,6 +11659,16 @@ class HomeActivity : AppCompatActivity() {
         renderDesktop()
     }
 
+    /** Number of distinct member apps that currently have unread notifications. */
+    private fun folderAppsWithBadgesCount(members: List<FolderMember>): Int {
+        if (!prefs.badgesEnabled) return 0
+        return try {
+            members.map { it.packageName }.distinct().count {
+                com.romaster.launcher.data.BadgeStore.get(it) > 0
+            }
+        } catch (_: Exception) { 0 }
+    }
+
     private fun createFolderPreviewDrawable(item: HomeItem, size: Int): android.graphics.drawable.Drawable {
         val bmp = android.graphics.Bitmap.createBitmap(size, size, android.graphics.Bitmap.Config.ARGB_8888)
         val canvas = android.graphics.Canvas(bmp)
@@ -11652,6 +11694,8 @@ class HomeActivity : AppCompatActivity() {
             icon.setBounds(left, top, left + cell, top + cell)
             icon.draw(canvas)
         }
+        // Badge is applied as a separate overlay on the folder ImageView (not baked in),
+        // so it is not clipped by the icon bitmap edges.
         return android.graphics.drawable.BitmapDrawable(resources, bmp)
     }
 
@@ -11669,12 +11713,21 @@ class HomeActivity : AppCompatActivity() {
             tag = item.id
             isClickable = true
             isFocusable = true
+            clipChildren = false
+            clipToPadding = false
         }
-        val image = ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(iconSize, iconSize)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            setImageDrawable(createFolderPreviewDrawable(item, iconSize))
-            elevation = 2 * density
+        val folderBadge = folderAppsWithBadgesCount(item.folderMembers)
+        val iconFrame = BadgeOverlay.buildFrame(
+            this,
+            createFolderPreviewDrawable(item, iconSize),
+            iconSize,
+            folderBadge,
+            prefs
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                BadgeOverlay.frameSize(iconSize, prefs, folderBadge > 0),
+                BadgeOverlay.frameSize(iconSize, prefs, folderBadge > 0)
+            )
         }
         val label = TextView(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, labelHeight)
@@ -11685,7 +11738,7 @@ class HomeActivity : AppCompatActivity() {
             maxLines = 2
             setShadowLayer(2f, 0f, 1f, 0x80000000.toInt())
         }
-        root.addView(image)
+        root.addView(iconFrame)
         root.addView(label)
 
         var downX = 0f
@@ -12120,6 +12173,13 @@ class HomeActivity : AppCompatActivity() {
         }
     }
 
+    /** Re-open a desktop folder after the member picker without prune/collapse. */
+    private fun openFolderAfterEdit(item: HomeItem) {
+        if (!item.isFolder) return
+        closeFolderOverlay()
+        openFolderInternal(item)
+    }
+
     private fun openFolder(item: HomeItem) {
         if (!item.isFolder) return
         // Drawer groups are virtual — never prune into desktop items
@@ -12131,6 +12191,10 @@ class HomeActivity : AppCompatActivity() {
             }
         }
         closeFolderOverlay()
+        openFolderInternal(item)
+    }
+
+    private fun openFolderInternal(item: HomeItem) {
         // Remove any leftover folder overlays that might have lost their reference
         try {
             val hr = binding.homeRoot as ViewGroup
@@ -12602,37 +12666,52 @@ class HomeActivity : AppCompatActivity() {
             .setPositiveButton("Guardar") { d, _ ->
                 val wasOpen = openFolderItem?.id == folder.id
                 val previousKeys = selected.toSet()
-                folder.folderMembers.clear()
+                // Build a NEW list first — folder.folderMembers is often the SAME
+                // MutableList instance as the live HomeItem in homeItems. Doing
+                // clear() + addAll(sameList) would wipe the members and pruneFolder
+                // would then delete the desktop folder entirely.
+                val newMembers = mutableListOf<FolderMember>()
                 for (i in apps.indices) {
                     if (checked[i]) {
                         val a = apps[i]
-                        folder.folderMembers.add(
+                        newMembers.add(
                             FolderMember(a.packageName, a.activityName, a.label)
                         )
                     }
                 }
-                val newKeys = folder.folderMembers
+                val newKeys = newMembers
                     .map { "${it.packageName}/${it.activityName}" }
                     .toSet()
                 if (folder.id.startsWith("drawer_group_")) {
-                    // Keep smart auto-fill in sync with manual checkbox edits
+                    folder.folderMembers.clear()
+                    folder.folderMembers.addAll(newMembers)
                     try {
                         drawerGroupStore.applySmartMemberDiff(previousKeys, newKeys)
                     } catch (_: Exception) {}
                     syncDrawerGroupFromFolder(folder)
                 } else {
-                    // Persist into the live home item if this is a desktop folder
-                    homeItems.find { it.id == folder.id }?.let { live ->
-                        live.folderMembers.clear()
-                        live.folderMembers.addAll(folder.folderMembers)
-                    }
+                    val live = homeItems.find { it.id == folder.id } ?: folder
+                    // Replace contents safely even when live === folder (same list ref)
+                    val snapshot = newMembers.toList()
+                    live.folderMembers.clear()
+                    live.folderMembers.addAll(snapshot)
+                    live.isFolder = true
+                    if (live.folderName.isBlank()) live.folderName = folder.folderName.ifBlank { "Carpeta" }
+                    // Keep empty/1-app folders after explicit picker save — do not auto-prune here
                     saveAllItems()
                     desktopNeedsFullRender = true
                     renderDesktop()
                 }
                 closeFolderOverlay()
-                // Only reopen if the folder was already open (picker from "+"); menu path stays closed
-                if (wasOpen) openFolder(folder)
+                // Reopen without prune-collapse so the folder the user just edited stays visible
+                if (wasOpen && !folder.id.startsWith("drawer_group_")) {
+                    val live = homeItems.find { it.id == folder.id }
+                    if (live != null && live.isFolder) {
+                        openFolderAfterEdit(live)
+                    }
+                } else if (wasOpen) {
+                    openFolder(folder)
+                }
                 d.dismiss()
             }
             .setNegativeButton("Cancelar") { d, _ -> d.dismiss() }
@@ -12654,12 +12733,25 @@ class HomeActivity : AppCompatActivity() {
             isClickable = true
             isFocusable = true
         }
-        cell.addView(ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(iconSize, iconSize)
-            setImageDrawable(scaledAppIcon(app, iconSize) ?: safeIcon(app.icon))
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            adjustViewBounds = true
-        })
+        cell.clipChildren = false
+        cell.clipToPadding = false
+        val memberBadge = try {
+            if (prefs.badgesEnabled) com.romaster.launcher.data.BadgeStore.get(app.packageName) else 0
+        } catch (_: Exception) { 0 }
+        cell.addView(
+            BadgeOverlay.buildFrame(
+                this,
+                scaledAppIcon(app, iconSize) ?: safeIcon(app.icon),
+                iconSize,
+                memberBadge,
+                prefs
+            ).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    BadgeOverlay.frameSize(iconSize, prefs, memberBadge > 0),
+                    BadgeOverlay.frameSize(iconSize, prefs, memberBadge > 0)
+                )
+            }
+        )
         cell.addView(TextView(this).apply {
             text = app.label
             textSize = 11f

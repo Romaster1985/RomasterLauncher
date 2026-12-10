@@ -40,16 +40,63 @@ class UnreadBadgesActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = LauncherPrefs(this)
-        title = "Distintivos de no leídos"
-        supportActionBar?.setDisplayHomeAsUpEnabled(true)
+        supportActionBar?.hide()
 
-        val scroll = ScrollView(this).apply { setBackgroundColor(0xFF0D1B2A.toInt()) }
+        val outer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0xFF0D1B2A.toInt())
+            setPadding(0, dp(8), 0, 0)
+        }
+        // Custom top bar: back arrow + bold title (NoActionBar theme)
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(10), dp(16), dp(10))
+        }
+        bar.addView(TextView(this).apply {
+            text = "◀"
+            textSize = 22f
+            setTextColor(0xFF00E5FF.toInt())
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { finish() }
+            contentDescription = "Volver"
+        })
+        bar.addView(TextView(this).apply {
+            text = "Distintivos de no leídos"
+            textSize = 20f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setTextColor(0xFFFFFFFF.toInt())
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        bar.addView(Switch(this).apply {
+            isChecked = prefs.badgesEnabled
+            setOnCheckedChangeListener { _, on ->
+                prefs.badgesEnabled = on
+                if (on && !isNotificationAccessEnabled()) {
+                    Toast.makeText(this@UnreadBadgesActivity, "Activá el acceso a notificaciones", Toast.LENGTH_LONG).show()
+                    openNotificationAccessSettings()
+                }
+                rebuild()
+            }
+        })
+        outer.addView(bar)
+
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
         rootList = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(12), dp(16), dp(24))
+            setPadding(dp(16), dp(8), dp(16), dp(24))
         }
         scroll.addView(rootList)
-        setContentView(scroll)
+        outer.addView(scroll)
+        setContentView(outer)
         rebuild()
     }
 
@@ -62,17 +109,8 @@ class UnreadBadgesActivity : AppCompatActivity() {
         previewHost = null
         previewBadge = null
 
-        addSwitchRow("Distintivos de no leídos", prefs.badgesEnabled) { on ->
-            prefs.badgesEnabled = on
-            if (on && !isNotificationAccessEnabled()) {
-                Toast.makeText(this, "Activá el acceso a notificaciones", Toast.LENGTH_LONG).show()
-                openNotificationAccessSettings()
-            }
-            rebuild()
-        }
-
         if (!prefs.badgesEnabled) {
-            addHint("Activá el interruptor para configurar estilo, tamaño y posición del distintivo.")
+            addHint("Activá el interruptor de arriba para configurar estilo, tamaño y posición del distintivo.")
             return
         }
 
@@ -264,7 +302,7 @@ class UnreadBadgesActivity : AppCompatActivity() {
             })
         }
 
-        // Floating badge preview (positioned over icon)
+        // Floating badge preview (positioned over icon, Nova-like overhang)
         val badge = TextView(this).apply {
             gravity = Gravity.CENTER
             elevation = 6f * density
@@ -290,14 +328,14 @@ class UnreadBadgesActivity : AppCompatActivity() {
         val box = host.layoutParams?.width ?: (140 * density).toInt()
         val iconLeft = (box - iconPx) / 2f
         val iconTop = (box - iconPx) / 2f
-        val margin = badgeD * 0.08f
+        val overhang = badgeD * 0.32f
         val left: Float
         val top: Float
         when (prefs.badgePosition) {
-            0 -> { left = iconLeft + margin; top = iconTop + margin }
-            2 -> { left = iconLeft + margin; top = iconTop + iconPx - badgeD - margin }
-            3 -> { left = iconLeft + iconPx - badgeD - margin; top = iconTop + iconPx - badgeD - margin }
-            else -> { left = iconLeft + iconPx - badgeD - margin; top = iconTop + margin }
+            0 -> { left = iconLeft - overhang * 0.25f; top = iconTop - overhang * 0.25f }
+            2 -> { left = iconLeft - overhang * 0.25f; top = iconTop + iconPx - badgeD + overhang * 0.25f }
+            3 -> { left = iconLeft + iconPx - badgeD + overhang * 0.25f; top = iconTop + iconPx - badgeD + overhang * 0.25f }
+            else -> { left = iconLeft + iconPx - badgeD + overhang * 0.25f; top = iconTop - overhang * 0.25f }
         }
         badge.text = if (prefs.badgeStyle == "dots") " " else "3"
         badge.setTextColor(prefs.badgeTextColor)

@@ -131,7 +131,12 @@ class WidgetPickerSheet(
                     q.contains("stack") || q.contains("romaster") || q.contains("gif") || q.contains("caj") || q.contains("drawer") || q.contains("apps")))
             {
                 var romExpanded = q.isNotEmpty()
-                val romHeader = makeRomasterHeader(density, romExpanded)
+                var romCount = 0
+                if (onPickStack != null || onLongPressDragStack != null) romCount++
+                if (onPickGif != null || onLongPressDragGif != null) romCount++
+                if (onPickDrawer != null || onLongPressDragDrawer != null) romCount++
+                if (onPickClock != null || onLongPressDragClock != null) romCount++
+                val romHeader = makeRomasterHeader(density, romExpanded, romCount)
                 val romBody = LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
                     visibility = if (romExpanded) View.VISIBLE else View.GONE
@@ -245,7 +250,7 @@ class WidgetPickerSheet(
         rebuild("")
     }
 
-    private fun makeRomasterHeader(density: Float, expanded: Boolean = false): View {
+    private fun makeRomasterHeader(density: Float, expanded: Boolean = false, widgetCount: Int = 4): View {
         return LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -286,7 +291,7 @@ class WidgetPickerSheet(
                 textSize = 15f
             })
             texts.addView(TextView(context).apply {
-                text = "1 widget"
+                text = if (widgetCount == 1) "1 widget" else "$widgetCount widgets"
                 setTextColor(0xFFAAAAAA.toInt())
                 textSize = 12f
             })

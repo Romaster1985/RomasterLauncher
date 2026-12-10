@@ -9,11 +9,10 @@ import android.graphics.RectF
 import android.graphics.drawable.Drawable
 import com.romaster.launcher.data.LauncherPrefs
 import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.roundToInt
 
 /**
  * Wraps an app icon [Drawable] and paints an unread badge according to [LauncherPrefs].
+ * Badge sits slightly outside the icon corner (Nova-like overhang).
  */
 class BadgeDrawable(
     private val base: Drawable,
@@ -32,13 +31,19 @@ class BadgeDrawable(
         color = 0xFFFFFFFF.toInt()
     }
 
-    init {
-        base.bounds = bounds
-    }
-
     override fun onBoundsChange(bounds: Rect) {
         super.onBoundsChange(bounds)
-        base.bounds = bounds
+        // Inset the base icon a little so the badge can overhang without being clipped
+        // as hard against the view edge.
+        val inset = if (count > 0 && prefs.badgesEnabled) {
+            (max(bounds.width(), bounds.height()) * 0.06f).toInt().coerceAtLeast(1)
+        } else 0
+        base.setBounds(
+            bounds.left + inset,
+            bounds.top + inset,
+            bounds.right - inset,
+            bounds.bottom - inset
+        )
     }
 
     override fun draw(canvas: Canvas) {
@@ -52,25 +57,26 @@ class BadgeDrawable(
             else -> 0.28f
         }
         val badgeD = max(b.width(), b.height()) * sizeFrac
-        val margin = badgeD * 0.08f
+        // Push outward past the icon edge (Nova-style)
+        val overhang = badgeD * 0.32f
         val left: Float
         val top: Float
         when (prefs.badgePosition) {
             0 -> { // top-left
-                left = b.left + margin
-                top = b.top + margin
+                left = b.left - overhang * 0.25f
+                top = b.top - overhang * 0.25f
             }
             2 -> { // bottom-left
-                left = b.left + margin
-                top = b.bottom - badgeD - margin
+                left = b.left - overhang * 0.25f
+                top = b.bottom - badgeD + overhang * 0.25f
             }
             3 -> { // bottom-right
-                left = b.right - badgeD - margin
-                top = b.bottom - badgeD - margin
+                left = b.right - badgeD + overhang * 0.25f
+                top = b.bottom - badgeD + overhang * 0.25f
             }
             else -> { // top-right (default)
-                left = b.right - badgeD - margin
-                top = b.top + margin
+                left = b.right - badgeD + overhang * 0.25f
+                top = b.top - overhang * 0.25f
             }
         }
         val rect = RectF(left, top, left + badgeD, top + badgeD)

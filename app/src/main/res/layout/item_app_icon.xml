@@ -7,17 +7,27 @@
     android:orientation="vertical"
     android:gravity="center_horizontal"
     android:padding="6dp"
+    android:clipChildren="false"
+    android:clipToPadding="false"
     android:background="@drawable/ripple_soft"
     android:clickable="true"
     android:focusable="true">
 
-    <!-- No background behind the icon — preserves transparency from icon packs -->
-    <ImageView
-        android:id="@+id/iconImage"
+    <FrameLayout
+        android:id="@+id/iconFrame"
         android:layout_width="52dp"
         android:layout_height="52dp"
-        android:scaleType="fitCenter"
-        android:contentDescription="@null" />
+        android:clipChildren="false"
+        android:clipToPadding="false">
+
+        <ImageView
+            android:id="@+id/iconImage"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:layout_gravity="center"
+            android:scaleType="fitCenter"
+            android:contentDescription="@null" />
+    </FrameLayout>
 
     <TextView
         android:id="@+id/iconLabel"

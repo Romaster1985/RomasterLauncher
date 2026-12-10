@@ -50,7 +50,8 @@ class AppIconAdapter(
             val id: String,
             val name: String,
             val icon: android.graphics.drawable.Drawable?,
-            val isSmart: Boolean = false
+            val isSmart: Boolean = false,
+            val badgeCount: Int = 0
         ) : Row()
     }
 
@@ -154,6 +155,8 @@ class AppIconAdapter(
     }
 
     inner class AppVH(itemView: View) : RecyclerView.ViewHolder(itemView) {
+        private val iconFrame: android.widget.FrameLayout? =
+            itemView.findViewById(R.id.iconFrame)
         private val iconImage: ImageView = itemView.findViewById(R.id.iconImage)
         private val iconLabel: TextView = itemView.findViewById(R.id.iconLabel)
         private val touchSlop = ViewConfiguration.get(itemView.context).scaledTouchSlop
@@ -199,16 +202,45 @@ class AppIconAdapter(
         fun applyIconSize() {
             val size = iconSizePx
             if (size <= 0) return
+            val prefs = try {
+                com.romaster.launcher.data.LauncherPrefs(itemView.context)
+            } catch (_: Exception) { null }
+            val frameSz = if (prefs != null) {
+                // Always leave room so badges can appear without relayout jump
+                BadgeOverlay.frameSize(size, prefs, prefs.badgesEnabled)
+            } else size
+            iconFrame?.let { frame ->
+                val flp = frame.layoutParams
+                if (flp.width != frameSz || flp.height != frameSz) {
+                    flp.width = frameSz
+                    flp.height = frameSz
+                    frame.layoutParams = flp
+                }
+                frame.clipChildren = false
+                frame.clipToPadding = false
+            }
             val lp = iconImage.layoutParams
             if (lp.width != size || lp.height != size) {
                 lp.width = size
                 lp.height = size
+                if (lp is android.widget.FrameLayout.LayoutParams) {
+                    lp.gravity = android.view.Gravity.CENTER
+                }
                 iconImage.layoutParams = lp
             }
             iconImage.minimumWidth = size
             iconImage.minimumHeight = size
             iconImage.scaleType = ImageView.ScaleType.FIT_CENTER
             iconImage.requestLayout()
+        }
+
+        private fun setBadge(count: Int) {
+            val frame = iconFrame ?: return
+            val size = if (iconSizePx > 0) iconSizePx else iconImage.layoutParams?.width?.takeIf { it > 0 } ?: 52
+            val prefs = try {
+                com.romaster.launcher.data.LauncherPrefs(itemView.context)
+            } catch (_: Exception) { return }
+            BadgeOverlay.apply(frame, count, size, prefs)
         }
 
         fun bindGroup(group: Row.Group) {
@@ -223,6 +255,7 @@ class AppIconAdapter(
                 else itemView.context.getColor(R.color.romaster_text_primary)
             )
             applyIconSize()
+            setBadge(group.badgeCount)
             itemView.setOnClickListener(null)
             itemView.setOnLongClickListener(null)
             itemView.isClickable = true
@@ -317,18 +350,15 @@ class AppIconAdapter(
                 cache?.getScaled(baseKey, app.icon, size)
             } catch (_: Exception) { null }
             val baseIcon = scaled ?: app.icon
+            iconImage.setImageDrawable(baseIcon)
+            iconLabel.text = app.label
+            iconLabel.setTextColor(itemView.context.getColor(R.color.romaster_text_primary))
+            applyIconSize()
             val badgeCount = try {
                 val p = com.romaster.launcher.data.LauncherPrefs(itemView.context)
                 if (p.badgesEnabled) com.romaster.launcher.data.BadgeStore.get(app.packageName) else 0
             } catch (_: Exception) { 0 }
-            iconImage.setImageDrawable(
-                if (badgeCount > 0 && baseIcon != null) {
-                    BadgeDrawable(baseIcon.mutate(), badgeCount, com.romaster.launcher.data.LauncherPrefs(itemView.context))
-                } else baseIcon
-            )
-            iconLabel.text = app.label
-            iconLabel.setTextColor(itemView.context.getColor(R.color.romaster_text_primary))
-            applyIconSize()
+            setBadge(badgeCount)
 
             itemView.setOnTouchListener { v, event ->
                 when (event.actionMasked) {
