@@ -31,6 +31,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -55,21 +56,52 @@ class AppRepository(private val context: Context) {
 
     private val loadMutex = Mutex()
     @Volatile private var needsRefresh = false
+    /** Packages that changed since last drawer/UI consume — incremental, not full rescan. */
+    private val dirtyPackages = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     private val packageReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            // Do NOT wipe _apps to empty — that causes gray icons on soft resume.
-            // Mark dirty and schedule a background reload so the drawer updates immediately.
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+            if (intent == null) return
+            // Prefer incremental update for a single package. Full force-reload only
+            // if we cannot extract the package name (rare).
+            val pkg = intent.data?.schemeSpecificPart
+            val action = intent.action ?: return
+            val replacing = intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)
+            // Skip the intermediate REMOVED that precedes REPLACED — handle on ADDED/REPLACED.
+            if (action == Intent.ACTION_PACKAGE_REMOVED && replacing) return
+
+            val app = context.applicationContext as? com.romaster.launcher.RomasterApp
+            val scope = app?.appScope
+            if (pkg.isNullOrBlank()) {
+                needsRefresh = true
+                scope?.launch {
+                    try { loadApps(force = true) } catch (_: Exception) {}
+                } ?: Thread {
+                    try {
+                        kotlinx.coroutines.runBlocking { loadApps(force = true) }
+                    } catch (_: Exception) {}
+                }.start()
+                return
+            }
+            dirtyPackages.add(pkg)
             needsRefresh = true
-            // Fire-and-forget reload on a background thread
-            Thread {
-                try {
-                    // Blocking load on worker; publishes via _apps StateFlow
-                    kotlinx.coroutines.runBlocking {
-                        loadApps(force = true)
+            if (scope != null) {
+                scope.launch {
+                    try { applyPackageDelta(pkg, action) } catch (_: Exception) {
+                        try { loadApps(force = true) } catch (_: Exception) {}
                     }
-                } catch (_: Exception) {}
-            }.start()
+                }
+            } else {
+                Thread {
+                    try {
+                        kotlinx.coroutines.runBlocking { applyPackageDelta(pkg, action) }
+                    } catch (_: Exception) {
+                        try {
+                            kotlinx.coroutines.runBlocking { loadApps(force = true) }
+                        } catch (_: Exception) {}
+                    }
+                }.start()
+            }
         }
     }
 
@@ -87,6 +119,94 @@ class AppRepository(private val context: Context) {
             @Suppress("UnspecifiedRegisterReceiverFlag")
             context.registerReceiver(packageReceiver, filter)
         }
+    }
+
+    /** Packages touched since last [consumeDirtyPackages] (install / uninstall / update). */
+    fun consumeDirtyPackages(): Set<String> {
+        val out = dirtyPackages.toSet()
+        dirtyPackages.clear()
+        return out
+    }
+
+    /**
+     * Incremental list update for one package — avoids full PM scan + full icon-cache wipe.
+     * Falls back to full [loadApps] if the list was empty (cold).
+     */
+    suspend fun applyPackageDelta(packageName: String, action: String) {
+        if (packageName.isBlank()) return
+        if (_apps.value.isEmpty()) {
+            loadApps(force = true)
+            return
+        }
+        loadMutex.withLock {
+            try {
+                (context.applicationContext as? com.romaster.launcher.RomasterApp)
+                    ?.iconCache?.removePackage(packageName)
+            } catch (_: Exception) {}
+
+            val current = _apps.value.toMutableList()
+            // Always drop previous activities for this package first
+            current.removeAll { it.packageName == packageName }
+
+            val isRemoval = action == Intent.ACTION_PACKAGE_REMOVED
+            if (!isRemoval) {
+                val mainIntent = Intent(Intent.ACTION_MAIN, null).apply {
+                    addCategory(Intent.CATEGORY_LAUNCHER)
+                    setPackage(packageName)
+                }
+                val resolveInfos: List<ResolveInfo> = try {
+                    pm.queryIntentActivities(mainIntent, 0)
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                for (ri in resolveInfos) {
+                    val activityInfo = ri.activityInfo ?: continue
+                    val activityName = activityInfo.name
+                    if (packageName == context.packageName) continue
+                    val label = try {
+                        ri.loadLabel(pm)?.toString() ?: packageName
+                    } catch (_: Exception) {
+                        packageName
+                    }
+                    val cacheKey = "default:$packageName/$activityName"
+                    val defaultIcon = try {
+                        ri.loadIcon(pm)?.also { d ->
+                            try {
+                                (context.applicationContext as? com.romaster.launcher.RomasterApp)
+                                    ?.iconCache?.put(cacheKey, d)
+                            } catch (_: Exception) {}
+                        }
+                    } catch (_: Exception) {
+                        null
+                    }
+                    val packed = try {
+                        iconPackManager.getIcon(packageName, activityName, defaultIcon)
+                    } catch (_: Exception) {
+                        defaultIcon
+                    }
+                    val isSystem = try {
+                        (activityInfo.applicationInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                    } catch (_: Exception) {
+                        false
+                    }
+                    current.add(
+                        AppInfo(
+                            packageName = packageName,
+                            activityName = activityName,
+                            label = label,
+                            icon = packed ?: defaultIcon,
+                            isSystemApp = isSystem
+                        )
+                    )
+                }
+            }
+            current.sortBy { it.label.lowercase() }
+            _apps.value = current
+        }
+        needsRefresh = true
+        try {
+            com.romaster.launcher.ui.WidgetPickerSheet.invalidateProviderCache()
+        } catch (_: Exception) {}
     }
 
     fun consumeNeedsRefresh(): Boolean {

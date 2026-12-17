@@ -131,6 +131,8 @@ class HomeActivity : AppCompatActivity() {
      * Set true after layout changes, item edits, page rebuild needs, or cold start.
      */
     private var desktopNeedsFullRender = true
+    /** Debounced metrics settle after insets/wallpaper — avoids full widget rebuild. */
+    private var metricsSettleRunnable: Runnable? = null
     private var dockPageIndex = 0
     private var dockSwipeActive = false
     private var dockTouchStartX = 0f
@@ -141,6 +143,31 @@ class HomeActivity : AppCompatActivity() {
     private var rows = 6
     private var cellWidth = 0f
     private var cellHeight = 0f
+    /**
+     * Snapshot of grid metrics keyed by **physical screen size** (not container height).
+     * Wallpaper / insets change container height for a few frames; remeasuring then
+     * shifts icons and breaks widgets. We restore this snapshot and skip measuring.
+     */
+    private data class GridSnapshot(
+        val screenW: Int,
+        val screenH: Int,
+        val cols: Int,
+        val rows: Int,
+        val showDock: Boolean,
+        val dockGapDp: Int,
+        val cellW: Float,
+        val cellH: Float,
+        val contentW: Float,
+        val contentH: Float
+    )
+    private var gridSnapshot: GridSnapshot? = null
+    // Back-compat aliases used across the file
+    private var settledCellWidth: Float
+        get() = gridSnapshot?.cellW ?: 0f
+        set(v) { /* written via saveGridSnapshot */ }
+    private var settledCellHeight: Float
+        get() = gridSnapshot?.cellH ?: 0f
+        set(v) { }
     private var desktopIconPx = 0
     private var drawerIconPx = 0
 
@@ -498,6 +525,12 @@ class HomeActivity : AppCompatActivity() {
                 binding.desktopContainer.paddingRight,
                 binding.desktopContainer.paddingBottom
             )
+            // Wallpaper / soft-resume fire insets with transient container heights.
+            // If we already have a screen-keyed grid snapshot, do NOTHING — no remeasure,
+            // no reposition, no widget rebuild. That was the icon jump + broken widgets loop.
+            if (gridSnapshot == null || !gridSnapshotMatchesScreen()) {
+                scheduleMetricsSettle()
+            }
             insets
         }
 
@@ -723,7 +756,8 @@ class HomeActivity : AppCompatActivity() {
             suspend fun paintAll() {
                 withContext(Dispatchers.Main) {
                     fun doPaint() {
-                        calculateMetrics()
+                        // First stable paint: measure for real (locks settled cell size)
+                        calculateMetrics(force = settledCellWidth <= 1f)
                         if (cellWidth <= 1f || cellHeight <= 1f) return
                         renderDesktop()
                         renderDock()
@@ -773,7 +807,7 @@ class HomeActivity : AppCompatActivity() {
                     // Dock may have been enabled by seed — reflect visibility
                     if (prefs.showDock) binding.dockArea.visibility = View.VISIBLE
                     desktopNeedsFullRender = true
-                    calculateMetrics()
+                    calculateMetrics(force = settledCellWidth <= 1f)
                     renderDesktop()
                     renderDock()
                     desktopNeedsFullRender = false
@@ -824,30 +858,250 @@ class HomeActivity : AppCompatActivity() {
      * Every widget/icon position goes through [gridRect] / [snapSpanToGrid] so the
      * footprint is always an exact matrix of cells (chessboard style).
      */
-    private fun calculateMetrics() {
+    /** Drop screen-keyed snapshot so the next [calculateMetrics] measures once. */
+    private fun invalidateGridMetrics(reason: String = "") {
+        gridSnapshot = null
+        if (reason.isNotEmpty()) {
+            FileLogger.log("GridMetrics", "invalidate: $reason")
+        }
+    }
+
+    private fun gridSnapshotMatchesScreen(): Boolean {
+        val snap = gridSnapshot ?: return false
+        val dm = resources.displayMetrics
+        val showDock = prefs.showDock || prefs.showDrawerButton
+        return snap.screenW == dm.widthPixels &&
+            snap.screenH == dm.heightPixels &&
+            snap.cols == prefs.desktopColumns.coerceAtLeast(1) &&
+            snap.rows == prefs.desktopRows.coerceAtLeast(1) &&
+            snap.showDock == showDock &&
+            snap.dockGapDp == prefs.desktopDockGapDp &&
+            snap.cellW > 1f && snap.cellH > 1f
+    }
+
+    /** Restore cell size from snapshot — no layout measurement. */
+    private fun restoreGridSnapshot(): Boolean {
+        val snap = gridSnapshot ?: return false
+        if (!gridSnapshotMatchesScreen()) return false
+        columns = snap.cols
+        rows = snap.rows
+        cellWidth = snap.cellW
+        cellHeight = snap.cellH
+        val density = resources.displayMetrics.density
+        val baseIcon = 56 * density
+        desktopIconPx = (baseIcon * prefs.desktopIconSizePercent / 100f).roundToInt()
+        drawerIconPx = (baseIcon * prefs.drawerIconSizePercent / 100f).roundToInt()
+        // Keep bottom pad consistent without changing cell size
+        val bottomPad = when {
+            snap.showDock ->
+                (snap.dockGapDp * density).toInt().coerceAtLeast((2 * density).toInt())
+            else -> (8 * density).toInt()
+        }
+        val c = binding.desktopContainer
+        if (c.paddingBottom != bottomPad) {
+            c.setPadding(c.paddingLeft, c.paddingTop, c.paddingRight, bottomPad)
+        }
+        return true
+    }
+
+    private fun saveGridSnapshot(contentW: Float, contentH: Float) {
+        val dm = resources.displayMetrics
+        gridSnapshot = GridSnapshot(
+            screenW = dm.widthPixels,
+            screenH = dm.heightPixels,
+            cols = columns,
+            rows = rows,
+            showDock = prefs.showDock || prefs.showDrawerButton,
+            dockGapDp = prefs.desktopDockGapDp,
+            cellW = cellWidth,
+            cellH = cellHeight,
+            contentW = contentW,
+            contentH = contentH
+        )
+        FileLogger.log(
+            "GridMetrics",
+            "saved snapshot ${dm.widthPixels}x${dm.heightPixels} " +
+                "cell=${cellWidth.toInt()}x${cellHeight.toInt()} grid=${columns}x${rows}"
+        )
+    }
+
+    /**
+     * Measure content size only for the **first** lock or forced invalidate.
+     * Uses min(container, root−dock) so we never snapshot a full-screen transient height.
+     * Dock height is max(measured, estimated) so an under-measured bar cannot inflate cells.
+     */
+    private fun measureDesktopContentSize(): Pair<Float, Float>? {
         val container = binding.desktopContainer
         val density = resources.displayMetrics.density
-        var bottomPad = when {
+        val bottomPad = when {
             prefs.showDock || prefs.showDrawerButton ->
                 (prefs.desktopDockGapDp * density).toInt().coerceAtLeast((2 * density).toInt())
             else -> (8 * density).toInt()
         }
-        // Overview no longer grows bottomPad: changing metrics mid enter/exit
-        // reflowed the grid and caused the visible "jump". Chrome floats on homeRoot.
         if (container.paddingBottom != bottomPad) {
-            container.setPadding(container.paddingLeft, container.paddingTop, container.paddingRight, bottomPad)
+            container.setPadding(
+                container.paddingLeft, container.paddingTop, container.paddingRight, bottomPad
+            )
         }
-        val w = (container.width - container.paddingLeft - container.paddingRight).toFloat()
-        val h = (container.height - container.paddingTop - container.paddingBottom).toFloat()
-        if (w <= 0f || h <= 0f) return
+        val cw = container.width
+        if (cw <= 0) return null
+        val w = (cw - container.paddingLeft - container.paddingRight).toFloat()
+        if (w <= 0f) return null
+
+        val navBottom = try {
+            ViewCompat.getRootWindowInsets(binding.homeRoot)
+                ?.getInsets(WindowInsetsCompat.Type.systemBars())?.bottom ?: 0
+        } catch (_: Exception) {
+            0
+        }
+        // dockPager 72dp + indicators ~16dp + paddings ~12dp + bar paddingBottom 6dp
+        val estimatedBar = if (prefs.showDock || prefs.showDrawerButton) {
+            (72f * density + 16f * density + 12f * density + 6f * density).toInt() + navBottom
+        } else {
+            navBottom + (8 * density).toInt()
+        }
+        val barH = binding.bottomBar.height.coerceAtLeast(0).coerceAtLeast(
+            if (prefs.showDock || prefs.showDrawerButton) estimatedBar / 2 else 0
+        ).let { measured ->
+            // Prefer the larger of measured vs estimate when dock is on — never underestimate chrome
+            if (prefs.showDock || prefs.showDrawerButton) {
+                maxOf(measured, estimatedBar)
+            } else measured
+        }
+
+        var h = if (container.height > 0) {
+            (container.height - container.paddingTop - container.paddingBottom).toFloat()
+        } else 0f
+
+        val rootH = binding.homeRoot.height
+        if (rootH > 0 && barH > 0) {
+            val predicted = (rootH - barH - container.paddingTop - bottomPad).toFloat()
+            if (predicted > 1f) {
+                h = if (h > 1f) kotlin.math.min(h, predicted) else predicted
+            }
+        }
+        // Still require a real bottomBar measure when dock is shown (estimate alone is fallback)
+        if ((prefs.showDock || prefs.showDrawerButton) && binding.bottomBar.height <= 0 && rootH <= 0) {
+            return null
+        }
+        if (h <= 1f) return null
+        return w to h
+    }
+
+    /**
+     * @param force remeasure and overwrite snapshot (grid/dock settings change only).
+     * @return true if cell size changed vs previous in-memory values.
+     */
+    private fun calculateMetrics(force: Boolean = false): Boolean {
+        val prevW = cellWidth
+        val prevH = cellHeight
+        val density = resources.displayMetrics.density
         columns = prefs.desktopColumns.coerceAtLeast(1)
         rows = prefs.desktopRows.coerceAtLeast(1)
-        cellWidth = w / columns
-        cellHeight = h / rows
-
         val baseIcon = 56 * density
         desktopIconPx = (baseIcon * prefs.desktopIconSizePercent / 100f).roundToInt()
         drawerIconPx = (baseIcon * prefs.drawerIconSizePercent / 100f).roundToInt()
+
+        // ── Fast path: restore screen-keyed snapshot (wallpaper / page change / resume) ──
+        if (!force && restoreGridSnapshot()) {
+            return false
+        }
+
+        val size = measureDesktopContentSize() ?: run {
+            // No measure yet — if we have any snapshot, keep using it
+            if (restoreGridSnapshot()) return false
+            return false
+        }
+        val w = size.first
+        val h = size.second
+        cellWidth = w / columns
+        cellHeight = h / rows
+        saveGridSnapshot(w, h)
+        return kotlin.math.abs(cellWidth - prevW) > 0.5f ||
+            kotlin.math.abs(cellHeight - prevH) > 0.5f ||
+            prevW <= 1f
+    }
+
+    /**
+     * Cold start only: wait until chrome is stable, measure once, snapshot, paint.
+     * If a snapshot already matches this screen → no-op (wallpaper must not land here).
+     */
+    private fun scheduleMetricsSettle() {
+        if (gridSnapshotMatchesScreen() && binding.desktopContainer.childCount > 0) {
+            restoreGridSnapshot()
+            return
+        }
+        val r = metricsSettleRunnable
+        if (r != null) {
+            try { binding.homeRoot.removeCallbacks(r) } catch (_: Exception) {}
+        }
+        val next = Runnable {
+            metricsSettleRunnable = null
+            try {
+                if ((prefs.showDock || prefs.showDrawerButton) && binding.bottomBar.height <= 0) {
+                    scheduleMetricsSettle()
+                    return@Runnable
+                }
+                if (binding.homeRoot.height <= 0 || binding.desktopContainer.width <= 0) {
+                    scheduleMetricsSettle()
+                    return@Runnable
+                }
+                val bar1 = binding.bottomBar.height
+                binding.homeRoot.post {
+                    try {
+                        if (kotlin.math.abs(binding.bottomBar.height - bar1) > 2) {
+                            scheduleMetricsSettle()
+                            return@post
+                        }
+                        // Snapshot already good → leave icons alone
+                        if (gridSnapshotMatchesScreen() && binding.desktopContainer.childCount > 0) {
+                            restoreGridSnapshot()
+                            return@post
+                        }
+                        calculateMetrics(force = true)
+                        if (binding.desktopContainer.childCount == 0 &&
+                            (homeItems.isNotEmpty() || dockItems.isNotEmpty())
+                        ) {
+                            desktopNeedsFullRender = true
+                            renderDesktop()
+                            renderDock()
+                            desktopNeedsFullRender = false
+                        }
+                        // Never relayout existing views from settle when snapshot was empty
+                        // and we just created it — renderDesktop already placed them.
+                    } catch (_: Exception) {}
+                }
+            } catch (_: Exception) {}
+        }
+        metricsSettleRunnable = next
+        binding.homeRoot.postDelayed(next, 100L)
+    }
+
+    /** Reposition only (no host recreate). Uses snapshot metrics. */
+    private fun relayoutDesktopPositions(skipMeasure: Boolean = false) {
+        val container = binding.desktopContainer
+        if (container.width <= 0) return
+        if (!skipMeasure) {
+            if (!restoreGridSnapshot()) calculateMetrics(force = false)
+        }
+        if (cellWidth <= 1f || cellHeight <= 1f) return
+        if (container.childCount == 0) return
+
+        val pageItems = homeItems.filter { it.screen == currentPage && !it.isDock }
+        for (item in pageItems) {
+            val view = try {
+                container.findViewWithTag<View>(item.id)
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            try {
+                when {
+                    item.isAnyWidget -> positionWidget(view, item)
+                    else -> positionIcon(view, item.cellX, item.cellY)
+                }
+            } catch (_: Exception) {}
+        }
+        try { applyWidgetZOrder(container) } catch (_: Exception) {}
     }
 
     /** Pixel rect for a span matrix anchored at (cellX, cellY). */
@@ -942,13 +1196,13 @@ class HomeActivity : AppCompatActivity() {
     private fun renderDesktop() {
         val container = binding.desktopContainer
         if (appByKey.isEmpty() && allApps.isNotEmpty()) rebuildAppIndex()
-        // Always refresh metrics when the container is laid out
+        // Use locked metrics when available so page changes don't reflow the grid
         if (container.width > 0 && container.height > 0) {
-            calculateMetrics()
+            calculateMetrics(force = false)
         } else if (cellWidth <= 1f || cellHeight <= 1f) {
             // Not laid out yet — schedule a real render after layout
             container.doOnLayout {
-                calculateMetrics()
+                calculateMetrics(force = settledCellWidth <= 1f)
                 if (cellWidth > 1f) renderDesktop()
             }
             return
@@ -12348,11 +12602,33 @@ class HomeActivity : AppCompatActivity() {
         applyDrawerButtonVisibility()
         applyBottomBarOrder()
         binding.bottomBar.requestLayout()
+        // Grid / dock chrome changes must unlock cell size so we remeasure once
+        if (forceRender || gridChanged || chromeChanged) {
+            invalidateGridMetrics(
+                when {
+                    gridChanged -> "grid ${newCols}x${newRows}"
+                    chromeChanged -> "chrome dock=$showDock"
+                    else -> "force"
+                }
+            )
+        }
         // Only rebuild when something visible actually changed — not on every resume.
         if (forceRender || gridChanged || iconChanged || chromeChanged ||
             desktopNeedsFullRender || binding.desktopContainer.childCount == 0
         ) {
-            paintDesktopNow()
+            // Remeasure after bottomBar layout when chrome/grid changed
+            if (gridChanged || chromeChanged || forceRender) {
+                binding.bottomBar.post {
+                    try {
+                        calculateMetrics(force = true)
+                        paintDesktopNow()
+                    } catch (_: Exception) {
+                        paintDesktopNow()
+                    }
+                }
+            } else {
+                paintDesktopNow()
+            }
         } else {
             applyWallpaperOffset()
         }
@@ -13182,11 +13458,13 @@ class HomeActivity : AppCompatActivity() {
             }
         }
         bottomBar.addView(bottomAction(R.drawable.ic_overview_wallpaper, "Fondos de\npantalla") {
-            exitOverviewMode()
+            // Must finish overview **synchronously** before leaving Home. Async exit
+            // left scale/translation mid-flight → broken grid after wallpaper.
+            forceLeaveOverviewImmediate()
             openWallpaperPicker()
         })
         bottomBar.addView(bottomAction(R.drawable.ic_overview_settings, "Ajustes") {
-            exitOverviewMode()
+            forceLeaveOverviewImmediate()
             startActivity(Intent(this, SettingsActivity::class.java))
         })
 
@@ -15666,10 +15944,85 @@ class HomeActivity : AppCompatActivity() {
 
     private fun openWallpaperPicker() {
         try {
+            // Belt-and-suspenders: never open picker while overview transforms linger
+            forceLeaveOverviewImmediate()
             startActivity(Intent(this, WallpaperPickerActivity::class.java))
         } catch (e: Exception) {
             Toast.makeText(this, "No se pudo abrir el selector de fondos", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    /**
+     * Instantly cancel overview / edit-mode chrome and transforms.
+     * Used before opening Wallpaper/Settings and on every resume so we never stay
+     * in a half-exited state (scaled page + dock translationY) that corrupts layout.
+     */
+    private fun forceLeaveOverviewImmediate() {
+        try {
+            isOverviewMode = false
+            overviewLayoutActive = false
+            binding.desktopContainer.animate().cancel()
+            binding.bottomBar.animate().cancel()
+            binding.homeRoot.animate().cancel()
+            binding.btnOpenDrawer.animate().cancel()
+            try { clearOverviewChrome() } catch (_: Exception) {}
+            try {
+                findOverviewPageFrame()?.let { fr ->
+                    try { binding.desktopContainer.removeView(fr) } catch (_: Exception) {}
+                }
+            } catch (_: Exception) {}
+            // Desktop page at 1:1
+            val dc = binding.desktopContainer
+            dc.scaleX = 1f
+            dc.scaleY = 1f
+            dc.translationX = 0f
+            dc.translationY = 0f
+            dc.rotationX = 0f
+            dc.rotationY = 0f
+            dc.alpha = 1f
+            // Dock back in place (overview only translated it; layout slot stayed)
+            val bar = binding.bottomBar
+            bar.translationY = 0f
+            bar.alpha = 1f
+            if (prefs.showDock || prefs.showDrawerButton) {
+                if (bar.visibility != View.VISIBLE) bar.visibility = View.VISIBLE
+            }
+            if (prefs.showDock) {
+                try { binding.dockArea.visibility = View.VISIBLE } catch (_: Exception) {}
+            }
+            binding.homeRoot.scaleX = 1f
+            binding.homeRoot.scaleY = 1f
+            try { applyDrawerButtonVisibility() } catch (_: Exception) {}
+            try { resetDesktopTransforms() } catch (_: Exception) {}
+            try { enableDesktopHardwareLayer(false) } catch (_: Exception) {}
+        } catch (_: Exception) {}
+    }
+
+    /**
+     * If the live usable height is clearly smaller than the locked snapshot
+     * (snapshot taken while dock chrome was underestimated), shrink cell size
+     * and reposition icons only — no widget host recreate.
+     */
+    private fun correctGridIfSnapshotTooTall() {
+        val snap = gridSnapshot ?: return
+        if (!gridSnapshotMatchesScreen()) return
+        val size = measureDesktopContentSize() ?: return
+        val liveH = size.second
+        val liveW = size.first
+        // Only correct when live is meaningfully shorter (icons would spill over dock)
+        if (liveH >= snap.contentH * 0.98f) return
+        if (liveH <= 1f || liveW <= 1f) return
+        FileLogger.log(
+            "GridMetrics",
+            "correct tall snapshot ${snap.contentH.toInt()} → live ${liveH.toInt()}"
+        )
+        columns = snap.cols
+        rows = snap.rows
+        cellWidth = liveW / columns
+        cellHeight = liveH / rows
+        saveGridSnapshot(liveW, liveH)
+        relayoutDesktopPositions(skipMeasure = true)
+        try { renderDock() } catch (_: Exception) {}
     }
 
     @Deprecated("Deprecated in Java")
@@ -15972,18 +16325,38 @@ class HomeActivity : AppCompatActivity() {
     }
 
     override fun onResume() {
-        // Package install/uninstall may have marked the app list dirty
+        // Package install/uninstall: apply cached list (already updated incrementally
+        // by AppRepository). Only full-force scan if list is empty; never wipe the
+        // whole desktop for a single package change.
         try {
             if (appRepo.consumeNeedsRefresh()) {
                 lifecycleScope.launch {
                     try {
-                        val apps = withContext(Dispatchers.IO) { appRepo.loadApps(force = true) }
+                        val dirty = try { appRepo.consumeDirtyPackages() } catch (_: Exception) { emptySet() }
+                        val apps = withContext(Dispatchers.IO) {
+                            val cached = appRepo.getCachedApps()
+                            if (cached.isNotEmpty()) cached
+                            else appRepo.loadApps(force = true)
+                        }
                         allApps = apps
                         rebuildAppIndex()
                         if (::drawerAdapter.isInitialized) submitDrawerApps(apps)
-                        desktopNeedsFullRender = true
-                        renderDesktop()
-                        renderDock()
+                        // Desktop only if a known dirty package is visible — never full
+                        // rebuild just because the drawer list changed (wallpaper resume).
+                        val needsDesktop = dirty.isNotEmpty() && (
+                            homeItems.any { hi ->
+                                !hi.isDock && (
+                                    hi.packageName in dirty ||
+                                        (hi.isFolder && hi.folderMembers.any { it.packageName in dirty })
+                                    )
+                            } || dockItems.any { it.packageName in dirty }
+                        )
+                        if (needsDesktop) {
+                            // Light: keep host views; only icons for dirty packages need redraw
+                            // Full removeAllViews was reloading weather/stack after wallpaper.
+                            renderDesktop()
+                            renderDock()
+                        }
                     } catch (_: Exception) {}
                 }
             }
@@ -16033,6 +16406,8 @@ class HomeActivity : AppCompatActivity() {
             forceUnlockSettled("resume-disabled")
         }
         if (dualTransitionActive) clearDualLayers(keepIncoming = false)
+        // Always clear half-finished overview (wallpaper/settings return is the main culprit)
+        forceLeaveOverviewImmediate()
         if (!unlockAnimPlaying) {
             resetDesktopTransforms()
         }
@@ -16045,15 +16420,19 @@ class HomeActivity : AppCompatActivity() {
         if (layoutReload) prefs.pendingLayoutReload = false
         if (drawerReload) prefs.pendingDrawerReload = false
 
-        // ── Soft resume (normal return from WhatsApp/Chrome/etc.) ───────────
+        // ── Soft resume (normal return from WhatsApp/Chrome/wallpaper/etc.) ─
         // Process still warm + desktop already painted + no settings change:
-        // do NOT reload apps, do NOT paintDesktopNow, do NOT touch the dock.
+        // do NOT reload apps, do NOT paintDesktopNow. Only correct a too-tall grid.
         val warmUi =
             binding.desktopContainer.childCount > 0 &&
                 allApps.isNotEmpty() &&
                 homeItems.isNotEmpty()
         if (warmUi && !layoutReload && !drawerReload) {
             FileLogger.log("Lifecycle", "onResume soft — keep live UI (no reload)")
+            // After wallpaper/overview the snapshot may be taller than the real dock gap
+            binding.homeRoot.post {
+                try { correctGridIfSnapshotTooTall() } catch (_: Exception) {}
+            }
             return
         }
 

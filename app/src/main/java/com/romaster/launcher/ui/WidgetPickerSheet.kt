@@ -93,6 +93,18 @@ class WidgetPickerSheet(
         val entries: List<Entry>
     )
 
+    companion object {
+        private const val PROVIDER_CACHE_TTL_MS = 45_000L
+        @Volatile private var providerGroupsCache: List<Group>? = null
+        @Volatile private var providerGroupsCacheAtMs: Long = 0L
+
+        /** Call after package install/uninstall so the next open of the picker rebuilds. */
+        fun invalidateProviderCache() {
+            providerGroupsCache = null
+            providerGroupsCacheAtMs = 0L
+        }
+    }
+
     /** ScrollView of the list — used by HomeActivity to know if at top for swipe-down close. */
     var listScrollView: ScrollView? = null
         private set
@@ -106,7 +118,8 @@ class WidgetPickerSheet(
         val mgr = AppWidgetManager.getInstance(context)
         val pm = context.packageManager
         val dm = context.resources.displayMetrics
-        val groups = buildGroups(mgr, pm, dm)
+        // Cached provider list — installedProviders + loadPreview is expensive on mid-range SoCs
+        val groups = cachedProviderGroups(mgr, pm, dm)
 
         parent.removeAllViews()
         parent.orientation = LinearLayout.VERTICAL
@@ -1094,6 +1107,22 @@ class WidgetPickerSheet(
             }
         }
         return root
+    }
+
+    private fun cachedProviderGroups(
+        mgr: AppWidgetManager,
+        pm: android.content.pm.PackageManager,
+        dm: DisplayMetrics
+    ): List<Group> {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val hit = providerGroupsCache
+        if (hit != null && now - providerGroupsCacheAtMs < PROVIDER_CACHE_TTL_MS) {
+            return hit
+        }
+        val built = buildGroups(mgr, pm, dm)
+        providerGroupsCache = built
+        providerGroupsCacheAtMs = now
+        return built
     }
 
     private fun buildGroups(

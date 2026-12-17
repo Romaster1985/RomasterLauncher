@@ -101,6 +101,20 @@ class IconCache(private val appContext: Context) {
         cache.remove(key)
     }
 
+    /**
+     * Drop all cache entries that mention [packageName]
+     * (default:/pack: keys and any @size scaled variants).
+     */
+    @Synchronized
+    fun removePackage(packageName: String) {
+        if (packageName.isBlank()) return
+        val needle = packageName
+        val keys = cache.snapshot().keys.filter { key ->
+            key.contains(needle)
+        }
+        keys.forEach { cache.remove(it) }
+    }
+
     /** Drop pack-specific entries (including @size variants). */
     @Synchronized
     fun clearPack(packPackage: String?) {
