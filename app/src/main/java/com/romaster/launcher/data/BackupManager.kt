@@ -108,10 +108,10 @@ class BackupManager(
             val name = f.name.ifBlank { "wallpaper_$idx.jpg" }
             addUnique("wallpaper/$name", f)
         }
-        // Assembled modules (previews + embedded GIF media + index)
-        for (f in AssembledModuleStore.mediaFiles(context)) {
-            val name = f.name.ifBlank { "asm_${f.hashCode()}" }
-            addUnique("assembled_modules/$name", f)
+        // Assembled modules: one folder per widget name so preview.png never collides
+        // assembled_modules/<Widget Name>/preview.png (+ config, media, fonts)
+        for ((zipPath, f) in AssembledModuleStore.backupEntries(context)) {
+            addUnique(zipPath, f)
         }
         return out
     }
@@ -283,8 +283,12 @@ class BackupManager(
             zos.putNextEntry(ZipEntry("romaster_backup.json"))
             zos.write(jsonBytes)
             zos.closeEntry()
+            val written = mutableSetOf<String>()
             for (m in media) {
-                zos.putNextEntry(ZipEntry(m.zipPath))
+                val path = m.zipPath.trimStart('/')
+                if (path.isBlank() || path in written) continue
+                written.add(path)
+                zos.putNextEntry(ZipEntry(path))
                 FileInputStream(m.file).use { it.copyTo(zos) }
                 zos.closeEntry()
             }

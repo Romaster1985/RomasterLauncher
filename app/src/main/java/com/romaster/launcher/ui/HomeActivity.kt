@@ -21,9 +21,12 @@ import android.appwidget.AppWidgetHost
 import android.appwidget.AppWidgetHostView
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProviderInfo
+import android.content.BroadcastReceiver
 import android.content.ComponentName
-import androidx.activity.result.contract.ActivityResultContracts
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import androidx.activity.result.contract.ActivityResultContracts
 import android.graphics.Point
 import android.graphics.Matrix
 import android.graphics.ImageDecoder
@@ -32,6 +35,9 @@ import android.net.Uri
 import java.io.File
 import java.io.FileOutputStream
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
@@ -98,6 +104,24 @@ class HomeActivity : AppCompatActivity() {
     private val APPWIDGET_HOST_ID = 0x524F4D53 // "ROMS"
     /** One AppWidgetHostView per id — createView only once */
     private val widgetHostViews = mutableMapOf<Int, android.appwidget.AppWidgetHostView>()
+
+    /**
+     * Central clock for modular / assembled formula widgets.
+     * Per-view postDelayed chains were dying (detach, stuck evaluating flag) so
+     * clocks only updated on page change (full recreate). One hub + TIME_TICK
+     * keeps hh:mm correct; a 1s loop runs only while some formula needs seconds.
+     */
+    private data class ModularTickTarget(
+        val host: View,
+        @Volatile var needsSeconds: Boolean,
+        val refresh: () -> Unit
+    )
+    private val modularTickTargets =
+        java.util.concurrent.CopyOnWriteArrayList<ModularTickTarget>()
+    private val modularTickHandler = Handler(Looper.getMainLooper())
+    private var modularSecondRunnable: Runnable? = null
+    private var modularTimeReceiver: BroadcastReceiver? = null
+    private var modularHubStarted = false
     private var pendingWidgetInfo: AppWidgetProviderInfo? = null
     private var pendingWidgetSpanX = 1
     private var pendingWidgetSpanY = 1
@@ -9585,6 +9609,121 @@ class HomeActivity : AppCompatActivity() {
      * Renders [HomeItem.modularFormula] with optional custom font and solid/gradient colors.
      * Live-ticks once per second while attached; long-press opens the modular options menu.
      */
+    /** True when formula output can change every second (ss / :ss / bare s in df). */
+    private fun formulaNeedsSeconds(formula: String): Boolean {
+        val f = formula.lowercase()
+        if (f.contains("ss")) return true
+        // df(...s...) but not just "mm" — look for second token
+        return Regex("""df\s*\([^)]*\bss?\b[^)]*\)""").containsMatchIn(f)
+    }
+
+    private fun ensureModularTickHub() {
+        if (modularHubStarted) return
+        modularHubStarted = true
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_TIME_TICK,
+                    Intent.ACTION_TIME_CHANGED,
+                    Intent.ACTION_TIMEZONE_CHANGED,
+                    Intent.ACTION_DATE_CHANGED -> pulseModularTicks(secondsOnly = false)
+                }
+            }
+        }
+        modularTimeReceiver = receiver
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_TIME_TICK)
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+            addAction(Intent.ACTION_DATE_CHANGED)
+        }
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                registerReceiver(receiver, filter)
+            }
+        } catch (_: Exception) {
+            modularHubStarted = false
+            modularTimeReceiver = null
+        }
+    }
+
+    private fun stopModularTickHub() {
+        modularSecondRunnable?.let { modularTickHandler.removeCallbacks(it) }
+        modularSecondRunnable = null
+        modularTickTargets.clear()
+        modularTimeReceiver?.let { r ->
+            try { unregisterReceiver(r) } catch (_: Exception) {}
+        }
+        modularTimeReceiver = null
+        modularHubStarted = false
+    }
+
+    private fun registerModularTick(
+        host: View,
+        formulaProvider: () -> String,
+        refresh: () -> Unit
+    ) {
+        ensureModularTickHub()
+        // Replace any prior registration for this host
+        modularTickTargets.removeAll { it.host === host }
+        val needsSec = formulaNeedsSeconds(formulaProvider())
+        val target = ModularTickTarget(host, needsSec, refresh)
+        modularTickTargets.add(target)
+        host.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {
+                // Re-arm second loop if needed; immediate refresh
+                target.needsSeconds = formulaNeedsSeconds(formulaProvider())
+                ensureModularSecondLoop()
+                try { refresh() } catch (_: Exception) {}
+            }
+            override fun onViewDetachedFromWindow(v: View) {
+                modularTickTargets.removeAll { it.host === host }
+                ensureModularSecondLoop()
+            }
+        })
+        ensureModularSecondLoop()
+        try { refresh() } catch (_: Exception) {}
+    }
+
+    private fun ensureModularSecondLoop() {
+        val need = modularTickTargets.any { it.needsSeconds && it.host.isAttachedToWindow }
+        if (!need) {
+            modularSecondRunnable?.let { modularTickHandler.removeCallbacks(it) }
+            modularSecondRunnable = null
+            return
+        }
+        if (modularSecondRunnable != null) return
+        val r = object : Runnable {
+            override fun run() {
+                val still = modularTickTargets.any { it.needsSeconds && it.host.isAttachedToWindow }
+                if (!still) {
+                    modularSecondRunnable = null
+                    return
+                }
+                pulseModularTicks(secondsOnly = true)
+                modularTickHandler.postDelayed(this, 1000L)
+            }
+        }
+        modularSecondRunnable = r
+        // Align near the next whole second
+        val delay = 1000L - (SystemClock.elapsedRealtime() % 1000L)
+        modularTickHandler.postDelayed(r, delay.coerceIn(16L, 1000L))
+    }
+
+    private fun pulseModularTicks(secondsOnly: Boolean) {
+        if (modularTickTargets.isEmpty()) return
+        for (t in modularTickTargets) {
+            if (!t.host.isAttachedToWindow) continue
+            if (secondsOnly && !t.needsSeconds) continue
+            try {
+                t.refresh()
+            } catch (_: Exception) {}
+        }
+    }
+
     private fun createModularWidgetView(item: HomeItem): View? {
         val density = resources.displayMetrics.density
         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
@@ -10105,43 +10244,36 @@ class HomeActivity : AppCompatActivity() {
             val formula = live.modularFormula.ifBlank { "\$df(hh:mm)\$" }
             if (evaluating) return
             evaluating = true
-            // Formula evaluation off the UI thread — only the result touches the view
-            lifecycleScope.launch(Dispatchers.Default) {
+            // Prefer app-level scope so a brief lifecycle blip cannot stick evaluating=true
+            val scope = (application as? RomasterApp)?.appScope ?: lifecycleScope
+            scope.launch(Dispatchers.Default) {
                 val rendered = try {
                     FormulaEngine.evaluate(formula, applicationContext)
                 } catch (_: Exception) {
                     formula
                 }.ifBlank { " " }
-                withContext(Dispatchers.Main) {
-                    evaluating = false
-                    if (!wrap.isAttachedToWindow) return@withContext
-                    val textChanged = rendered != lastRendered
-                    if (textChanged) {
-                        lastRendered = rendered
-                        // Keep previous stickyShader while text/layout updates
-                        textView.setContentText(rendered)
-                        if (live.modularGradient) {
-                            applyGradientIfNeeded(live)
+                try {
+                    withContext(Dispatchers.Main) {
+                        if (!wrap.isAttachedToWindow) return@withContext
+                        val textChanged = rendered != lastRendered
+                        if (textChanged) {
+                            lastRendered = rendered
+                            textView.setContentText(rendered)
+                            if (live.modularGradient) {
+                                applyGradientIfNeeded(live)
+                            }
+                        }
+                        if (forceStyle || cachedSizeSp.isNaN()) {
+                            applyStyle(live, force = true)
+                        } else if (textChanged && live.modularGradient) {
+                            textView.post { applyGradientIfNeeded(live) }
                         }
                     }
-                    if (forceStyle || cachedSizeSp.isNaN()) {
-                        applyStyle(live, force = true)
-                    } else if (textChanged && live.modularGradient) {
-                        textView.post { applyGradientIfNeeded(live) }
-                    }
+                } finally {
+                    evaluating = false
                 }
             }
         }
-
-        val tick = object : Runnable {
-            override fun run() {
-                if (!wrap.isAttachedToWindow) return
-                // Text-only update every second (no font reload / no layoutParams churn)
-                refreshText(forceStyle = false)
-                wrap.postDelayed(this, 1000L)
-            }
-        }
-        wrap.setTag(0x4D4F4455, tick)
 
         // Only re-map gradient when the host actually changes size (not on every text layout)
         wrap.addOnLayoutChangeListener { _, left, top, right, bottom, ol, ot, or, ob ->
@@ -10156,10 +10288,15 @@ class HomeActivity : AppCompatActivity() {
             applyAlignIfNeeded(live)
             textView.post { applyGradientIfNeeded(live) }
         }
-        wrap.post {
-            refreshText(forceStyle = true)
-            if (wrap.isAttachedToWindow) wrap.post(tick)
-        }
+        registerModularTick(
+            host = wrap,
+            formulaProvider = {
+                (homeItems.find { it.id == item.id } ?: item).modularFormula
+                    .ifBlank { "\$df(hh:mm)\$" }
+            },
+            refresh = { refreshText(forceStyle = false) }
+        )
+        wrap.post { refreshText(forceStyle = true) }
         return wrap
     }
 
@@ -10233,7 +10370,7 @@ class HomeActivity : AppCompatActivity() {
                     private val blendS = m.optDouble("modularBlendStrength", 1.0).toFloat().coerceIn(0f, 1f)
                     private val blendC = m.optDouble("modularBlendCenter", 0.5).toFloat().coerceIn(0f, 1f)
                     private val vertical = m.optBoolean("modularGradientVertical", true)
-                    private val rendered: String = try {
+                    private var rendered: String = try {
                         FormulaEngine.evaluate(formula, this@HomeActivity)
                     } catch (_: Exception) { formula }.ifBlank { " " }
                     private val typefaceTf: android.graphics.Typeface = try {
@@ -10243,6 +10380,18 @@ class HomeActivity : AppCompatActivity() {
                             android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
                         }
                     } catch (_: Exception) { android.graphics.Typeface.DEFAULT }
+
+                    /** Called by modular clock hub when the minute/second changes. */
+                    fun updateFormulaText() {
+                        val next = try {
+                            FormulaEngine.evaluate(formula, this@HomeActivity)
+                        } catch (_: Exception) {
+                            formula
+                        }.ifBlank { " " }
+                        if (next == rendered) return
+                        rendered = next
+                        if (width > 1 && height > 1) renderFrame()
+                    }
 
                     fun renderFrame() {
                         val w = width.coerceAtLeast(1)
@@ -10639,27 +10788,32 @@ class HomeActivity : AppCompatActivity() {
         wrap.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> layoutChildren() }
         wrap.post { layoutChildren() }
 
-        // Light 1s tick for modular formula text inside the assembly
-        val tick = object : Runnable {
-            override fun run() {
-                if (!wrap.isAttachedToWindow) return
-                for (i in 0 until membersArr.length()) {
-                    val m = membersArr.optJSONObject(i) ?: continue
-                    if (m.optString("kind", "modular") != "modular") continue
-                    val formula = m.optString("modularFormula", "\$df(hh:mm)\$")
-                    val rendered = try {
-                        FormulaEngine.evaluate(formula, this@HomeActivity)
-                    } catch (_: Exception) {
-                        formula
+        // Central hub drives formula text for modular members (not a fragile per-view chain)
+        fun refreshAssembledFormulas() {
+            if (!wrap.isAttachedToWindow) return
+            for (ch in children) {
+                if (ch.kind != "modular") continue
+                try {
+                    val method = ch.view.javaClass.methods.firstOrNull {
+                        it.name == "updateFormulaText" && it.parameterTypes.isEmpty()
                     }
-                    val child = children.getOrNull(i)?.view as? TextView ?: continue
-                    if (child.text?.toString() != rendered) child.text = rendered
-                }
-                wrap.postDelayed(this, 1000L)
+                    method?.invoke(ch.view)
+                } catch (_: Exception) {}
             }
         }
-        wrap.setTag(0x41534D54, tick)
-        wrap.post { if (wrap.isAttachedToWindow) wrap.post(tick) }
+        val anySeconds = (0 until membersArr.length()).any { i ->
+            val m = membersArr.optJSONObject(i) ?: return@any false
+            m.optString("kind", "modular") == "modular" &&
+                formulaNeedsSeconds(m.optString("modularFormula", "\$df(hh:mm)\$"))
+        }
+        registerModularTick(
+            host = wrap,
+            formulaProvider = {
+                // If any member needs seconds, report a formula that keeps the 1s loop alive
+                if (anySeconds) "\$df(hh:mm:ss)\$" else "\$df(hh:mm)\$"
+            },
+            refresh = { refreshAssembledFormulas() }
+        )
         applyGifAnimState(wrap, item)
         return wrap
     }
@@ -16299,6 +16453,7 @@ class HomeActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        stopModularTickHub()
         unregisterUnlockReceiver()
         super.onDestroy()
     }
@@ -16308,6 +16463,8 @@ class HomeActivity : AppCompatActivity() {
 
         super.onPause()
         // Keep unlockReceiver registered so we still get SCREEN_OFF while stopped.
+        // Modular TIME_TICK receiver stays registered so clocks keep advancing
+        // while another activity is briefly on top (settings / wallpaper).
     }
 
     override fun onTrimMemory(level: Int) {
@@ -16432,6 +16589,12 @@ class HomeActivity : AppCompatActivity() {
             // After wallpaper/overview the snapshot may be taller than the real dock gap
             binding.homeRoot.post {
                 try { correctGridIfSnapshotTooTall() } catch (_: Exception) {}
+                // Force formula clocks to catch up (minute may have changed while away)
+                try {
+                    ensureModularTickHub()
+                    pulseModularTicks(secondsOnly = false)
+                    ensureModularSecondLoop()
+                } catch (_: Exception) {}
             }
             return
         }
