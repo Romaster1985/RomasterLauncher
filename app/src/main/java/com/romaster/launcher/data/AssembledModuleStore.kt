@@ -217,20 +217,52 @@ object AssembledModuleStore {
     }
 
     fun mediaFiles(ctx: Context): List<File> {
-        val out = mutableListOf<File>()
+        return backupEntries(ctx).map { it.second }
+    }
+
+    /**
+     * Files to embed in a launcher backup ZIP.
+     * Paths are unique per assembly folder so multiple widgets never collide on
+     * the same entry name (old bug: every preview became assembled_modules/preview.png).
+     *
+     *   assembled_modules/<Widget Name>/preview.png
+     *   assembled_modules/<Widget Name>/config.json
+     *   assembled_modules/<Widget Name>/media/<file>
+     *   assembled_modules/<Widget Name>/fonts/<file>
+     */
+    fun backupEntries(ctx: Context): List<Pair<String, File>> {
+        val out = mutableListOf<Pair<String, File>>()
+        val usedZip = mutableSetOf<String>()
+        fun add(zipPath: String, f: File) {
+            if (!f.isFile || f.length() <= 0L) return
+            if (zipPath in usedZip) return
+            usedZip.add(zipPath)
+            out.add(zipPath to f)
+        }
         for (a in list(ctx)) {
+            val folderName = try {
+                File(a.previewPath).parentFile?.name?.takeIf { it.isNotBlank() }
+            } catch (_: Exception) {
+                null
+            } ?: safeFolderName(a.name, a.id)
+            val base = "assembled_modules/$folderName"
             try {
-                val f = File(a.previewPath)
-                if (f.isFile) out.add(f)
+                val preview = File(a.previewPath)
+                if (preview.isFile) add("$base/preview.png", preview)
+                val parent = preview.parentFile
+                if (parent != null) {
+                    val config = File(parent, "config.json")
+                    if (config.isFile) add("$base/config.json", config)
+                }
             } catch (_: Exception) {}
             a.members.forEach { m ->
                 if (m.gifPath.isNotBlank()) {
                     val g = File(m.gifPath)
-                    if (g.isFile) out.add(g)
+                    if (g.isFile) add("$base/media/${g.name.ifBlank { "img.bin" }}", g)
                 }
                 if (m.modularFontPath.isNotBlank()) {
                     val f = File(m.modularFontPath)
-                    if (f.isFile) out.add(f)
+                    if (f.isFile) add("$base/fonts/${f.name.ifBlank { "font.ttf" }}", f)
                 }
             }
         }
@@ -256,7 +288,13 @@ object AssembledModuleStore {
             val fontsDir = File(folder, "fonts").apply { mkdirs() }
             var previewPath = parsed.previewPath
             val pKey = parsed.previewPath.substringAfterLast('/')
-            val mappedPreview = mediaMap[parsed.previewPath] ?: mediaMap["assembled_modules/$pKey"]
+            // Prefer folder-scoped zip path; keep legacy flat assembled_modules/preview.png
+            val mappedPreview =
+                mediaMap[parsed.previewPath]
+                    ?: mediaMap["assembled_modules/$folderName/preview.png"]
+                    ?: mediaMap["assembled_modules/$pKey"]
+                    ?: mediaMap["assembled_modules/preview.png"]
+                    ?: mediaMap[pKey]
             if (mappedPreview != null && mappedPreview.isFile) {
                 val dest = File(folder, "preview.png")
                 try {
@@ -274,7 +312,12 @@ object AssembledModuleStore {
                 var out = m
                 if (m.kind == "gif" && m.gifPath.isNotBlank()) {
                     val key = m.gifPath.substringAfterLast('/')
-                    val mapped = mediaMap[m.gifPath] ?: mediaMap["assembled_modules/$key"]
+                    val mapped = mediaMap[m.gifPath]
+                        ?: mediaMap["assembled_modules/$folderName/media/$key"]
+                        ?: mediaMap["assembled_modules/$folderName/$key"]
+                        ?: mediaMap["media/$key"]
+                        ?: mediaMap["assembled_modules/$key"]
+                        ?: mediaMap[key]
                     val src = mapped ?: File(m.gifPath).takeIf { it.isFile }
                     if (src != null && src.isFile) {
                         val dest = File(mediaDir, src.name)
@@ -287,8 +330,11 @@ object AssembledModuleStore {
                 if (m.kind == "modular" && m.modularFontPath.isNotBlank()) {
                     val key = m.modularFontPath.substringAfterLast('/')
                     val mapped = mediaMap[m.modularFontPath]
+                        ?: mediaMap["assembled_modules/$folderName/fonts/$key"]
+                        ?: mediaMap["assembled_modules/$folderName/$key"]
                         ?: mediaMap["modular_fonts/$key"]
                         ?: mediaMap["assembled_modules/$key"]
+                        ?: mediaMap[key]
                     val src = mapped ?: File(m.modularFontPath).takeIf { it.isFile }
                     if (src != null && src.isFile) {
                         val dest = File(fontsDir, src.name)
