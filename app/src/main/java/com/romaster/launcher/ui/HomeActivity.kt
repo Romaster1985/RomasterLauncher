@@ -412,6 +412,8 @@ class HomeActivity : AppCompatActivity() {
                 // Delete previous file if different
                 val prev = item.gifPath
                 item.gifPath = dest.absolutePath
+                // Static file wins over formula source
+                item.gifFormula = ""
                 if (prev.isNotBlank() && prev != item.gifPath) {
                     safeDeleteMedia(prev)
                 }
@@ -516,6 +518,10 @@ class HomeActivity : AppCompatActivity() {
         setContentView(binding.root)
         // Listen for SCREEN_OFF/ON/USER_PRESENT for the whole Activity lifetime
         registerUnlockReceiver()
+        // Media sessions for $mi(cover)$ IMG widgets (needs notification listener)
+        try {
+            com.romaster.launcher.data.MediaNowPlayingStore.ensureStarted(this)
+        } catch (_: Exception) {}
 
         // Edge-to-edge: draw under status bar & gesture nav
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -11027,43 +11033,230 @@ class HomeActivity : AppCompatActivity() {
         }
         wrap.addView(image)
 
-        val path = item.gifPath
-        if (path.isNotBlank() && File(path).exists()) {
-            try {
-                if (android.os.Build.VERSION.SDK_INT >= 28) {
-                    val src = ImageDecoder.createSource(File(path))
-                    val drawable = ImageDecoder.decodeDrawable(src) { decoder, _, _ ->
-                        decoder.isMutableRequired = false
-                        decoder.setTargetColorSpace(
-                            android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB)
-                        )
-                    }
-                    image.setImageDrawable(drawable)
-                    if (drawable is AnimatedImageDrawable) {
-                        drawable.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
-                        drawable.start()
-                    }
-                } else {
-                    image.setImageURI(Uri.fromFile(File(path)))
+        // Last visual key bound into this ImageView — skip decode if unchanged
+        var lastBoundKey: String = ""
+
+        fun bindGifImage(live: HomeItem, force: Boolean = false) {
+            // Remove empty-state placeholder if present
+            for (i in wrap.childCount - 1 downTo 0) {
+                val c = wrap.getChildAt(i)
+                if (c !== image && c.tag == "gif_placeholder") {
+                    try { wrap.removeViewAt(i) } catch (_: Exception) {}
                 }
-                applyGifAspectMode(image, item.gifAspectMode)
-            } catch (e: Exception) {
-                FileLogger.e("GifWidget", "decode failed path=$path", e)
+            }
+            wrap.setOnClickListener(null)
+            val formula = live.gifFormula.trim()
+            if (formula.isNotBlank()) {
+                try {
+                    com.romaster.launcher.data.MediaNowPlayingStore.ensureStarted(this@HomeActivity)
+                } catch (_: Exception) {}
+                val snap = com.romaster.launcher.data.MediaNowPlayingStore.snapshot()
+                val resolved = try {
+                    FormulaEngine.evaluate(formula, this@HomeActivity).trim()
+                } catch (_: Exception) {
+                    ""
+                }
+                // Key: track identity + resolved path — ignore play/pause position
+                val key = if (resolved.isNotBlank()) {
+                    "cover:${snap.trackKey}|$resolved"
+                } else {
+                    "default:${snap.trackKey}"
+                }
+                if (!force && key == lastBoundKey && image.drawable != null) {
+                    return
+                }
+                if (resolved.isNotBlank() &&
+                    bindGifImageFromPathOrUri(image, resolved, live.gifAspectMode)
+                ) {
+                    lastBoundKey = key
+                    wrap.background = null
+                    return
+                }
+                // No track / no cover → default art (bind once per empty key)
+                if (!force && lastBoundKey == key && image.drawable != null) return
+                try {
+                    image.setImageResource(R.drawable.ic_cover_art_default)
+                    applyGifAspectMode(image, live.gifAspectMode)
+                    lastBoundKey = key
+                    wrap.background = null
+                } catch (_: Exception) {
+                    image.setImageDrawable(null)
+                    lastBoundKey = ""
+                    addGifPlaceholder(wrap, density, empty = true)
+                }
+                return
+            }
+            val path = live.gifPath
+            val staticKey = "file:$path"
+            if (path.isNotBlank() && File(path).exists()) {
+                if (!force && staticKey == lastBoundKey && image.drawable != null) return
+                if (bindGifImageFromPathOrUri(image, path, live.gifAspectMode)) {
+                    lastBoundKey = staticKey
+                    wrap.background = null
+                    return
+                }
+                FileLogger.e("GifWidget", "decode failed path=$path", null)
                 image.setImageDrawable(null)
+                lastBoundKey = ""
                 addGifPlaceholder(wrap, density, empty = false)
+            } else {
+                lastBoundKey = ""
+                wrap.background = android.graphics.drawable.GradientDrawable().apply {
+                    cornerRadius = 16f * density
+                    setColor(0x22000000)
+                }
+                image.setImageDrawable(null)
+                addGifPlaceholder(wrap, density, empty = true)
+                wrap.setOnClickListener {
+                    if (draggingApp == null && resizingWidgetId == null) openGifFilePicker(item)
+                }
             }
-        } else {
-            wrap.background = android.graphics.drawable.GradientDrawable().apply {
-                cornerRadius = 16f * density
-                setColor(0x22000000)
+        }
+
+        bindGifImage(item, force = true)
+        // Resume formula-driven reactions (e.g. hue while $mi(playing)$) after page rebuild
+        if (item.reactionsJson.isNotBlank()) {
+            wrap.post {
+                if (wrap.isAttachedToWindow) {
+                    try { resumeFormulaTriggersForView(item, wrap) } catch (_: Exception) {}
+                }
             }
-            addGifPlaceholder(wrap, density, empty = true)
-            wrap.setOnClickListener {
-                if (draggingApp == null && resizingWidgetId == null) openGifFilePicker(item)
+        }
+        // Live media cover: refresh only when store notifies a visual track/art change
+        if (item.gifFormula.isNotBlank()) {
+            val mediaListener = {
+                val live = homeItems.find { it.id == item.id } ?: item
+                if (wrap.isAttachedToWindow && live.gifFormula.isNotBlank()) {
+                    bindGifImage(live, force = false)
+                }
             }
+            com.romaster.launcher.data.MediaNowPlayingStore.addListener(mediaListener)
+            wrap.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) {
+                    com.romaster.launcher.data.MediaNowPlayingStore.ensureStarted(this@HomeActivity)
+                    com.romaster.launcher.data.MediaNowPlayingStore.addListener(mediaListener)
+                    lastBoundKey = "" // view reattached — allow one rebind
+                    bindGifImage(homeItems.find { it.id == item.id } ?: item, force = true)
+                }
+                override fun onViewDetachedFromWindow(v: View) {
+                    com.romaster.launcher.data.MediaNowPlayingStore.removeListener(mediaListener)
+                }
+            })
         }
         applyGifAnimState(wrap, item)
         return wrap
+    }
+
+    /** Load [pathOrUri] into [image]; returns true on success. */
+    private fun bindGifImageFromPathOrUri(
+        image: ImageView,
+        pathOrUri: String,
+        aspectMode: String
+    ): Boolean {
+        if (pathOrUri.isBlank()) return false
+        return try {
+            when {
+                pathOrUri.startsWith("content://") || pathOrUri.startsWith("file://") ||
+                    pathOrUri.startsWith("http://") || pathOrUri.startsWith("https://") -> {
+                    image.setImageURI(Uri.parse(pathOrUri))
+                    if (image.drawable == null) return false
+                    applyGifAspectMode(image, aspectMode)
+                    true
+                }
+                File(pathOrUri).isFile -> {
+                    val f = File(pathOrUri)
+                    if (android.os.Build.VERSION.SDK_INT >= 28) {
+                        val src = ImageDecoder.createSource(f)
+                        val drawable = ImageDecoder.decodeDrawable(src) { decoder, _, _ ->
+                            decoder.isMutableRequired = false
+                            decoder.setTargetColorSpace(
+                                android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB)
+                            )
+                        }
+                        image.setImageDrawable(drawable)
+                        if (drawable is AnimatedImageDrawable) {
+                            drawable.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
+                            drawable.start()
+                        }
+                    } else {
+                        image.setImageURI(Uri.fromFile(f))
+                    }
+                    applyGifAspectMode(image, aspectMode)
+                    true
+                }
+                else -> false
+            }
+        } catch (e: Exception) {
+            FileLogger.e("GifWidget", "bind path failed: $pathOrUri", e)
+            false
+        }
+    }
+
+    private fun showGifFormulaDialog(item: HomeItem) {
+        dismissStackMenu()
+        val density = resources.displayMetrics.density
+        val input = android.widget.EditText(this).apply {
+            setText(item.gifFormula.ifBlank { "\$mi(cover)\$" })
+            setSelection(text?.length ?: 0)
+            hint = "\$mi(cover)\$"
+            setPadding(
+                (16 * density).toInt(), (12 * density).toInt(),
+                (16 * density).toInt(), (12 * density).toInt()
+            )
+            setTextColor(0xFFFFFFFF.toInt())
+            setHintTextColor(0x88FFFFFF.toInt())
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(0xFF2A2A2E.toInt())
+                cornerRadius = 10f * density
+            }
+        }
+        val tip = TextView(this).apply {
+            text = "Cover art del reproductor (Spotify, etc.). Requiere acceso a notificaciones del launcher.\n\nEjemplos:\n\$mi(cover)\$\n\$mi(title)\$ · \$mi(artist)\$"
+            setTextColor(0xCCFFFFFF.toInt())
+            textSize = 12.5f
+            setPadding(0, 0, 0, (10 * density).toInt())
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((20 * density).toInt(), (8 * density).toInt(), (20 * density).toInt(), (4 * density).toInt())
+            addView(tip)
+            addView(
+                input,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Cargar desde Fórmula")
+            .setView(box)
+            .setPositiveButton("OK") { _, _ ->
+                val formula = input.text?.toString()?.trim().orEmpty()
+                val live = homeItems.find { it.id == item.id } ?: return@setPositiveButton
+                live.gifFormula = formula
+                // Formula mode: keep gifPath as optional fallback only when formula clears
+                if (formula.isNotBlank()) {
+                    try {
+                        com.romaster.launcher.data.MediaNowPlayingStore.ensureStarted(this)
+                    } catch (_: Exception) {}
+                }
+                saveAllItems()
+                renderDesktop()
+                if (formula.isNotBlank()) {
+                    Toast.makeText(this, "Fórmula aplicada", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, "Fórmula quitada", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNeutralButton("Quitar fórmula") { _, _ ->
+                val live = homeItems.find { it.id == item.id } ?: return@setNeutralButton
+                live.gifFormula = ""
+                saveAllItems()
+                renderDesktop()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
     }
 
 
@@ -11133,6 +11326,7 @@ class HomeActivity : AppCompatActivity() {
 
     private fun addGifPlaceholder(parent: FrameLayout, density: Float, empty: Boolean) {
         val tv = TextView(this).apply {
+            tag = "gif_placeholder"
             text = if (empty) "Tocá para\ncargar imagen" else "Imagen\nno disponible"
             gravity = Gravity.CENTER
             setTextColor(0xCCFFFFFF.toInt())
@@ -11154,6 +11348,9 @@ class HomeActivity : AppCompatActivity() {
             live.reactionsJson = ReactionJson.encodeList(updated)
             item.reactionsJson = live.reactionsJson
             saveAllItems()
+            // Seed formula edges without firing, then start/stop watcher
+            seedFormulaTriggerStates(fireRising = false)
+            ensureFormulaTriggerWatch()
             Toast.makeText(this, "Reacciones guardadas", Toast.LENGTH_SHORT).show()
         }.show()
     }
@@ -11224,7 +11421,193 @@ class HomeActivity : AppCompatActivity() {
         return null
     }
 
-    private fun fireGifReaction(item: HomeItem, trigger: TriggerKind, target: View) {
+    /**
+     * Rising-edge (0→1) state for [TriggerKind.FORMULA] per item+recipe.
+     * Key = "itemId:recipeId".
+     */
+    private val formulaTriggerLast = mutableMapOf<String, Boolean>()
+    private var formulaTriggerRunnable: Runnable? = null
+    private val formulaTriggerHandler = Handler(Looper.getMainLooper())
+    private val formulaMediaListener: () -> Unit = { pulseFormulaTriggers() }
+
+    private fun anyFormulaTriggersConfigured(): Boolean {
+        return homeItems.any { item ->
+            if (!(item.isGifWidget || item.isClockWidget || item.isModularWidget || item.isAssembledWidget)) {
+                return@any false
+            }
+            if (item.reactionsJson.isBlank()) return@any false
+            ReactionJson.decodeList(item.reactionsJson).any { recipe ->
+                recipe.enabled && recipe.blocks.any {
+                    it.type == com.romaster.launcher.data.ReactionBlockType.TRIGGER &&
+                        it.triggerKind == TriggerKind.FORMULA &&
+                        it.triggerFormula.isNotBlank()
+                }
+            }
+        }
+    }
+
+    /** All FORMULA trigger blocks in a recipe (a recipe may have play + stop segments). */
+    private fun formulaTriggersIn(recipe: com.romaster.launcher.data.ReactionRecipe):
+        List<com.romaster.launcher.data.ReactionBlock> =
+        recipe.blocks.filter {
+            it.type == com.romaster.launcher.data.ReactionBlockType.TRIGGER &&
+                it.triggerKind == TriggerKind.FORMULA &&
+                it.triggerFormula.isNotBlank()
+        }
+
+    /** Read current formula values into [formulaTriggerLast]; optionally fire rising edges. */
+    private fun seedFormulaTriggerStates(fireRising: Boolean) {
+        val targets = homeItems.filter {
+            (it.isGifWidget || it.isClockWidget || it.isModularWidget || it.isAssembledWidget) &&
+                it.reactionsJson.isNotBlank()
+        }
+        for (item in targets) {
+            val recipes = ReactionJson.decodeList(item.reactionsJson)
+            for (recipe in recipes) {
+                if (!recipe.enabled) continue
+                for (tb in formulaTriggersIn(recipe)) {
+                    val key = "${item.id}:${recipe.id}:${tb.id}"
+                    val now = try {
+                        com.romaster.launcher.data.FormulaTriggerEval.isTruthy(this, tb.triggerFormula)
+                    } catch (_: Exception) {
+                        false
+                    }
+                    val prev = formulaTriggerLast[key] ?: false
+                    formulaTriggerLast[key] = now
+                    if (fireRising && !prev && now) {
+                        findGifReactionView(item)?.let {
+                            fireGifReaction(
+                                item, TriggerKind.FORMULA, it,
+                                onlyRecipeId = recipe.id,
+                                onlyTriggerBlockId = tb.id
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun ensureFormulaTriggerWatch() {
+        if (!anyFormulaTriggersConfigured()) {
+            stopFormulaTriggerWatch()
+            return
+        }
+        try {
+            com.romaster.launcher.data.MediaNowPlayingStore.ensureStarted(this)
+            com.romaster.launcher.data.MediaNowPlayingStore.addListener(formulaMediaListener)
+        } catch (_: Exception) {}
+        if (formulaTriggerRunnable != null) return
+        // Establish baseline without firing (avoids burst on editor save / resume)
+        seedFormulaTriggerStates(fireRising = false)
+        val r = object : Runnable {
+            override fun run() {
+                try {
+                    pulseFormulaTriggers()
+                } catch (_: Exception) {}
+                if (formulaTriggerRunnable === this) {
+                    // 1s is enough for si/bi; media also pushes via formulaMediaListener
+                    formulaTriggerHandler.postDelayed(this, 1000L)
+                }
+            }
+        }
+        formulaTriggerRunnable = r
+        formulaTriggerHandler.postDelayed(r, 1000L)
+    }
+
+    private fun stopFormulaTriggerWatch() {
+        formulaTriggerRunnable?.let { formulaTriggerHandler.removeCallbacks(it) }
+        formulaTriggerRunnable = null
+        try {
+            com.romaster.launcher.data.MediaNowPlayingStore.removeListener(formulaMediaListener)
+        } catch (_: Exception) {}
+    }
+
+    /**
+     * Evaluate all FORMULA trigger segments; fire only on false→true edges.
+     * Multi-trigger recipes (play→hue + stop→reset) use one key per trigger block.
+     */
+    private fun pulseFormulaTriggers() {
+        if (lifecycle.currentState != androidx.lifecycle.Lifecycle.State.RESUMED) return
+        if (android.os.SystemClock.elapsedRealtime() < globalTriggerGraceUntil) return
+        val targets = homeItems.filter {
+            (it.isGifWidget || it.isClockWidget || it.isModularWidget || it.isAssembledWidget) &&
+                it.reactionsJson.isNotBlank()
+        }
+        for (item in targets) {
+            val recipes = ReactionJson.decodeList(item.reactionsJson)
+            for (recipe in recipes) {
+                if (!recipe.enabled) continue
+                for (tb in formulaTriggersIn(recipe)) {
+                    val key = "${item.id}:${recipe.id}:${tb.id}"
+                    val now = try {
+                        com.romaster.launcher.data.FormulaTriggerEval.isTruthy(this, tb.triggerFormula)
+                    } catch (_: Exception) {
+                        false
+                    }
+                    val prev = formulaTriggerLast[key] ?: false
+                    formulaTriggerLast[key] = now
+                    if (!prev && now) {
+                        val view = findGifReactionView(item)
+                        if (view != null) {
+                            fireGifReaction(
+                                item, TriggerKind.FORMULA, view,
+                                onlyRecipeId = recipe.id,
+                                onlyTriggerBlockId = tb.id
+                            )
+                        } else {
+                            binding.desktopContainer.post {
+                                findGifReactionView(item)?.let {
+                                    fireGifReaction(
+                                        item, TriggerKind.FORMULA, it,
+                                        onlyRecipeId = recipe.id,
+                                        onlyTriggerBlockId = tb.id
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * After the widget view is (re)created (page change), re-fire FORMULA segments
+     * that are still true so infinite effects like Hue roll resume while music plays.
+     */
+    private fun resumeFormulaTriggersForView(item: HomeItem, view: View) {
+        if (item.reactionsJson.isBlank()) return
+        val recipes = ReactionJson.decodeList(item.reactionsJson)
+        for (recipe in recipes) {
+            if (!recipe.enabled) continue
+            for (tb in formulaTriggersIn(recipe)) {
+                val key = "${item.id}:${recipe.id}:${tb.id}"
+                val now = try {
+                    com.romaster.launcher.data.FormulaTriggerEval.isTruthy(this, tb.triggerFormula)
+                } catch (_: Exception) {
+                    false
+                }
+                formulaTriggerLast[key] = now
+                if (now) {
+                    // Level-true resume (not only rising edge) so page-return keeps effects
+                    fireGifReaction(
+                        item, TriggerKind.FORMULA, view,
+                        onlyRecipeId = recipe.id,
+                        onlyTriggerBlockId = tb.id
+                    )
+                }
+            }
+        }
+    }
+
+    private fun fireGifReaction(
+        item: HomeItem,
+        trigger: TriggerKind,
+        target: View,
+        onlyRecipeId: String? = null,
+        onlyTriggerBlockId: String? = null
+    ) {
         val live = homeItems.find { it.id == item.id } ?: item
         val recipes = ReactionJson.decodeList(live.reactionsJson)
         if (recipes.isEmpty()) return
@@ -11239,6 +11622,8 @@ class HomeActivity : AppCompatActivity() {
             target = target,
             currentPage = currentPage,
             batteryPct = battery,
+            onlyRecipeId = onlyRecipeId,
+            onlyTriggerBlockId = onlyTriggerBlockId,
             openApp = { pkg, act ->
                 try {
                     val intent = if (act.isNotBlank()) {
@@ -11683,6 +12068,9 @@ class HomeActivity : AppCompatActivity() {
             showAssembleModulesDialog(preselectId = item.id)
         }
         menuIconRow(card, R.drawable.icon_edit, "Cargar imagen / GIF") { openGifFilePicker(item) }
+        menuIconRow(card, R.drawable.icon_formula_edit, "Cargar desde Fórmula") {
+            showGifFormulaDialog(item)
+        }
         menuIconRow(card, R.drawable.icon_reactions, "Reacciones") { openReactionEditor(item) }
         menuIconRow(card, R.drawable.icon_free_position, "Aspect Mode") { showGifAspectModeDialog(item) }
         menuIconRow(card, R.drawable.icon_bring_to_front, "Traer al Frente") { bringWidgetToFront(item) }
@@ -12972,6 +13360,35 @@ class HomeActivity : AppCompatActivity() {
         val elapsed = if (unlockPlayStartedAt > 0L) System.currentTimeMillis() - unlockPlayStartedAt else -1L
         FileLogger.log("Unlock", "settled reason=$reason elapsedMs=$elapsed")
         unlockPlayStartedAt = 0L
+        // After lock the reaction animators were cancelled (clearAllRunning / pause).
+        // If $mi(playing)$ is still true, restart formula segments (hue roll, etc.).
+        binding.homeRoot.postDelayed({
+            try {
+                resumeAllVisibleFormulaTriggers()
+            } catch (_: Exception) {}
+        }, 280L)
+    }
+
+    /** Re-fire every FORMULA segment that is still truthy on a visible widget view. */
+    private fun resumeAllVisibleFormulaTriggers() {
+        if (!::binding.isInitialized) return
+        if (lifecycle.currentState != androidx.lifecycle.Lifecycle.State.RESUMED) return
+        val targets = homeItems.filter {
+            (it.isGifWidget || it.isClockWidget || it.isModularWidget || it.isAssembledWidget) &&
+                it.reactionsJson.isNotBlank()
+        }
+        if (targets.isEmpty()) return
+        // Ensure media + formula watch are alive after unlock
+        try {
+            com.romaster.launcher.data.MediaNowPlayingStore.ensureStarted(this)
+            ensureFormulaTriggerWatch()
+        } catch (_: Exception) {}
+        for (item in targets) {
+            val view = findGifReactionView(item) ?: continue
+            try {
+                resumeFormulaTriggersForView(item, view)
+            } catch (_: Exception) {}
+        }
     }
 
     /**
@@ -16453,14 +16870,18 @@ class HomeActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        stopFormulaTriggerWatch()
         stopModularTickHub()
+        try {
+            com.romaster.launcher.data.MediaNowPlayingStore.shutdown()
+        } catch (_: Exception) {}
         unregisterUnlockReceiver()
         super.onDestroy()
     }
 
     override fun onPause() {
         try { ReactionGlobalsStore.removeListener(globalBoolListener) } catch (_: Exception) {}
-
+        stopFormulaTriggerWatch()
         super.onPause()
         // Keep unlockReceiver registered so we still get SCREEN_OFF while stopped.
         // Modular TIME_TICK receiver stays registered so clocks keep advancing
@@ -16540,8 +16961,19 @@ class HomeActivity : AppCompatActivity() {
                 (if (softWarmEarly) 400L else 1200L)
             ReactionGlobalsStore.addListener(globalBoolListener)
         } catch (_: Exception) {}
+        try {
+            ensureFormulaTriggerWatch()
+        } catch (_: Exception) {}
 
         super.onResume()
+
+        // Soft return (no unlock anim): still restart sustained formula effects if needed
+        // (e.g. screen didn't fully go off but process paused animators).
+        if (softWarmEarly) {
+            binding.homeRoot.postDelayed({
+                try { resumeAllVisibleFormulaTriggers() } catch (_: Exception) {}
+            }, 350L)
+        }
         maybeOpenDrawerWidgetsFromSettings()
         try { appWidgetHost.startListening() } catch (_: Exception) {}
         registerUnlockReceiver()

@@ -912,6 +912,7 @@ class ReactionEditorDialog(
             TriggerKind.SWIPE_LEFT -> R.drawable.animator_trigger_swipe_left
             TriggerKind.SWIPE_RIGHT -> R.drawable.animator_trigger_swipe_right
             TriggerKind.GLOBAL_BOOL -> R.drawable.animator_trigger_global
+            TriggerKind.FORMULA -> R.drawable.animator_trigger_functions
         }
         ReactionBlockType.CONDITION -> R.drawable.animator_globals_conditions
         ReactionBlockType.ASSIGN ->
@@ -970,6 +971,7 @@ class ReactionEditorDialog(
                 TriggerKind.SWIPE_LEFT -> "Swipe left"
                 TriggerKind.SWIPE_RIGHT -> "Swipe right"
                 TriggerKind.GLOBAL_BOOL -> "Trigger Global bool"
+                TriggerKind.FORMULA -> "Trigger functions"
             }
         }.toTypedArray()
         val checked = kinds.indexOf(block.triggerKind).let { if (it >= 0) it else 0 }
@@ -982,11 +984,117 @@ class ReactionEditorDialog(
                 currentRecipe().blocks[index] = block
                 rebuildFlow()
                 d.dismiss()
-                if (kind == TriggerKind.GLOBAL_BOOL) {
-                    pickGlobalForTrigger(index, block)
+                when (kind) {
+                    TriggerKind.GLOBAL_BOOL -> pickGlobalForTrigger(index, block)
+                    TriggerKind.FORMULA -> editFormulaTrigger(index, block)
+                    else -> {}
                 }
             }
             .setNegativeButton("Cerrar", null)
+            .show()
+    }
+
+    /**
+     * Dialog to edit one or more formulas (AND). Fires when the combined
+     * condition rises from false → true (0 → 1).
+     */
+    private fun editFormulaTrigger(index: Int, block: ReactionBlock) {
+        val density = context.resources.displayMetrics.density
+        val input = android.widget.EditText(context).apply {
+            setText(
+                block.triggerFormula.ifBlank { "\$mi(playing)\$" }
+            )
+            setSelection(text?.length ?: 0)
+            minLines = 3
+            maxLines = 8
+            gravity = android.view.Gravity.TOP or android.view.Gravity.START
+            hint = "\$mi(playing)\$"
+            setPadding(
+                (14 * density).toInt(), (10 * density).toInt(),
+                (14 * density).toInt(), (10 * density).toInt()
+            )
+            setTextColor(0xFFFFFFFF.toInt())
+            setHintTextColor(0x88FFFFFF.toInt())
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(0xFF2A2A2E.toInt())
+                cornerRadius = 10f * density
+            }
+        }
+        val tip = android.widget.TextView(context).apply {
+            text = "Flanco 0→1 (false→true). Varias líneas = AND.\n" +
+                "2 triggers en la misma animación = 2 segmentos:\n" +
+                "  \$mi(playing)\$ → Hue  |  \$if(mi(playing)==0,1,0)\$ → Reset\n" +
+                "Ops: == != < >  & and   ^ | or\n" +
+                "Al cambiar de página se reanuda si sigue true.\n\n" +
+                "Ejemplos (tocá para insertar):\n" +
+                "• \$mi(playing)\$  música ON\n" +
+                "• \$if(mi(playing)==0, 1, 0)\$  música OFF\n" +
+                "• \$si(locked)\$  bloqueada\n" +
+                "• \$bi(charging)\$  cargando"
+            setTextColor(0xCCFFFFFF.toInt())
+            textSize = 12.5f
+            setPadding(0, 0, 0, (10 * density).toInt())
+        }
+        val examples = listOf(
+            "\$mi(playing)\$",
+            "\$if(mi(playing)==0, 1, 0)\$",
+            "\$si(locked)\$",
+            "\$si(land)\$",
+            "\$si(darkmode)\$",
+            "\$si(powersave)\$",
+            "\$si(alarmon)\$",
+            "\$bi(charging)\$"
+        )
+        val chips = android.widget.LinearLayout(context).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+        }
+        for (ex in examples) {
+            val chip = android.widget.TextView(context).apply {
+                text = ex
+                setTextColor(0xFF7CDBFF.toInt())
+                textSize = 13f
+                setPadding(
+                    (10 * density).toInt(), (6 * density).toInt(),
+                    (10 * density).toInt(), (6 * density).toInt()
+                )
+                setOnClickListener {
+                    val cur = input.text?.toString().orEmpty()
+                    if (cur.isBlank()) {
+                        input.setText(ex)
+                    } else if (!cur.contains(ex)) {
+                        input.setText(cur.trimEnd() + "\n" + ex)
+                    }
+                    input.setSelection(input.text?.length ?: 0)
+                }
+            }
+            chips.addView(chip)
+        }
+        val box = android.widget.LinearLayout(context).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(
+                (18 * density).toInt(), (8 * density).toInt(),
+                (18 * density).toInt(), (4 * density).toInt()
+            )
+            addView(tip)
+            addView(
+                input,
+                android.widget.LinearLayout.LayoutParams(
+                    android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                    android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+            addView(chips)
+        }
+        AlertDialog.Builder(context)
+            .setTitle("Trigger functions")
+            .setView(box)
+            .setPositiveButton("OK") { _, _ ->
+                block.triggerKind = TriggerKind.FORMULA
+                block.triggerFormula = input.text?.toString()?.trim().orEmpty()
+                currentRecipe().blocks[index] = block
+                rebuildFlow()
+            }
+            .setNegativeButton("Cancelar", null)
             .show()
     }
 

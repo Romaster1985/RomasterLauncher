@@ -131,6 +131,12 @@ data class HomeItem(
     /** Absolute path to the GIF file under app filesDir (empty until user picks one) */
     var gifPath: String = "",
     /**
+     * Optional KLWP-style image formula for IMG/GIF widgets, e.g. `$mi(cover)$`.
+     * When non-blank, the widget resolves the formula to a file path / URI and
+     * treats the result as the current image (static [gifPath] is ignored).
+     */
+    var gifFormula: String = "",
+    /**
      * How the GIF is shown inside its cell:
      * "fill" | "fit" | "stretch" | "crop" (crop = original pixels, centered, clipped)
      */

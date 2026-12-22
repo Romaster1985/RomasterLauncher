@@ -48,7 +48,12 @@ enum class TriggerKind {
     SWIPE_LEFT,
     SWIPE_RIGHT,
     /** Fires when a shared global bool equals the configured value (typically true). */
-    GLOBAL_BOOL
+    GLOBAL_BOOL,
+    /**
+     * Fires on rising edge (false→true) of one or more KLWP-style formulas
+     * (e.g. `$mi(playing)$`, `$si(locked)$`). See [ReactionBlock.triggerFormula].
+     */
+    FORMULA
 }
 
 enum class ConditionKind {
@@ -90,6 +95,11 @@ data class ReactionBlock(
     /** Trigger */
     var triggerKind: TriggerKind = TriggerKind.TAP,
     var triggerCount: Int = 1,
+    /**
+     * For [TriggerKind.FORMULA]: one formula per line (all must be truthy / AND).
+     * Examples: `$mi(playing)$`, `$si(locked)$`, `$bi(charging)$`.
+     */
+    var triggerFormula: String = "",
     /** Condition */
     var conditionKind: ConditionKind = ConditionKind.ALWAYS_TRUE,
     var conditionGlobalKey: String = "",
@@ -115,8 +125,11 @@ data class ReactionBlock(
     var assignNumber: Float = 0f
 ) {
     fun titleLine(): String = when (type) {
-        ReactionBlockType.TRIGGER ->
-            if (triggerKind == TriggerKind.GLOBAL_BOOL) "Trigger Global bool" else "Touch Trigger"
+        ReactionBlockType.TRIGGER -> when (triggerKind) {
+            TriggerKind.GLOBAL_BOOL -> "Trigger Global bool"
+            TriggerKind.FORMULA -> "Trigger functions"
+            else -> "Touch Trigger"
+        }
         ReactionBlockType.CONDITION -> "G Condition"
         ReactionBlockType.ACTION -> when (actionKind) {
             ActionKind.TRANSLATE_X -> "Translate x"
@@ -141,6 +154,15 @@ data class ReactionBlock(
             if (triggerKind == TriggerKind.GLOBAL_BOOL) {
                 val key = conditionGlobalKey.ifBlank { "?" }
                 "$key == $conditionBoolValue"
+            } else if (triggerKind == TriggerKind.FORMULA) {
+                val f = triggerFormula.lineSequence()
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .firstOrNull()
+                    ?: "?"
+                if (triggerFormula.lineSequence().count { it.trim().isNotEmpty() } > 1) {
+                    "$f +…"
+                } else f
             } else when (triggerKind) {
                 TriggerKind.TAP -> "Tap"
                 TriggerKind.DOUBLE_TAP -> "Double Tap"
@@ -150,6 +172,7 @@ data class ReactionBlock(
                 TriggerKind.SWIPE_LEFT -> "Swipe Left"
                 TriggerKind.SWIPE_RIGHT -> "Swipe Right"
                 TriggerKind.GLOBAL_BOOL -> "Global"
+                TriggerKind.FORMULA -> "Formula"
             }
         }
         ReactionBlockType.CONDITION -> when (conditionKind) {
@@ -198,6 +221,7 @@ data class ReactionBlock(
         put("connectorKind", connectorKind.name)
         put("triggerKind", triggerKind.name)
         put("triggerCount", triggerCount)
+        put("triggerFormula", triggerFormula)
         put("conditionKind", conditionKind.name)
         put("conditionGlobalKey", conditionGlobalKey)
         put("conditionBoolValue", conditionBoolValue)
@@ -228,6 +252,7 @@ data class ReactionBlock(
             triggerKind = runCatching { TriggerKind.valueOf(o.optString("triggerKind", "TAP")) }
                 .getOrDefault(TriggerKind.TAP),
             triggerCount = o.optInt("triggerCount", 1),
+            triggerFormula = o.optString("triggerFormula", ""),
             conditionKind = runCatching { ConditionKind.valueOf(o.optString("conditionKind", "ALWAYS_TRUE")) }
                 .getOrDefault(ConditionKind.ALWAYS_TRUE),
             conditionGlobalKey = o.optString("conditionGlobalKey", ""),

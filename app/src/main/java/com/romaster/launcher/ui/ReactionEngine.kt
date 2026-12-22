@@ -33,6 +33,7 @@ import com.romaster.launcher.data.ActionKind
 import com.romaster.launcher.data.AssignKind
 import com.romaster.launcher.data.ConditionKind
 import com.romaster.launcher.data.ConnectorKind
+import com.romaster.launcher.data.FormulaTriggerEval
 import com.romaster.launcher.data.ReactionBlock
 import com.romaster.launcher.data.ReactionBlockType
 import com.romaster.launcher.data.ReactionGlobalsStore
@@ -56,6 +57,10 @@ class ReactionEngine {
     private val runningCounts: MutableMap<Int, Int> =
         Collections.synchronizedMap(mutableMapOf())
 
+    /** Animators started on a target — cancelled by RESET or when formula goes false. */
+    private val activeAnims: MutableMap<Int, MutableList<Animator>> =
+        Collections.synchronizedMap(mutableMapOf())
+
     private var pendingAfterRun: MutableList<() -> Unit> = mutableListOf()
 
     fun isBusy(target: View): Boolean =
@@ -63,6 +68,39 @@ class ReactionEngine {
 
     fun clearAllRunning() {
         runningCounts.clear()
+        synchronized(activeAnims) {
+            activeAnims.values.forEach { list -> list.forEach { try { it.cancel() } catch (_: Exception) {} } }
+            activeAnims.clear()
+        }
+    }
+
+    /** Stop all reaction animators on [target] (hue roll, scale, etc.). */
+    fun cancelAnimsOn(target: View) {
+        val key = System.identityHashCode(target)
+        val list = synchronized(activeAnims) { activeAnims.remove(key) } ?: return
+        for (a in list) {
+            try { a.cancel() } catch (_: Exception) {}
+        }
+        try { target.animate().cancel() } catch (_: Exception) {}
+    }
+
+    private fun trackAnim(target: View, anim: Animator) {
+        val key = System.identityHashCode(target)
+        synchronized(activeAnims) {
+            activeAnims.getOrPut(key) { mutableListOf() }.add(anim)
+        }
+        anim.addListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: Animator) {
+                synchronized(activeAnims) {
+                    activeAnims[key]?.remove(animation)
+                }
+            }
+            override fun onAnimationCancel(animation: Animator) {
+                synchronized(activeAnims) {
+                    activeAnims[key]?.remove(animation)
+                }
+            }
+        })
     }
 
     fun runWhenIdle(block: () -> Unit) {
@@ -108,40 +146,82 @@ class ReactionEngine {
         batteryPct: Int,
         openApp: (packageName: String, activityName: String) -> Unit,
         openShortcut: (packageName: String, shortcutId: String) -> Unit,
-        onTransformSettled: ((View) -> Unit)? = null
+        onTransformSettled: ((View) -> Unit)? = null,
+        /** When set, only this recipe id runs (used for formula rising-edge). */
+        onlyRecipeId: String? = null,
+        /** When set with multi-trigger recipes, only this trigger block id runs. */
+        onlyTriggerBlockId: String? = null
     ) {
         val key = System.identityHashCode(target)
 
-        // Match ALL recipes for this trigger and start them in PARALLEL so a
-        // G Switch next to Scale can fire Rotate while Zoom is still running.
+        // A single recipe may contain several Trigger cards (e.g. play → hue,
+        // stop → reset). Each TRIGGER starts an independent segment.
         val matchedStages = ArrayList<List<List<ReactionBlock>>>()
         for (recipe in recipes) {
             if (!recipe.enabled) continue
-            val triggerBlock = recipe.blocks.firstOrNull { it.type == ReactionBlockType.TRIGGER }
-                ?: continue
-            if (triggerBlock.triggerKind != trigger) continue
-            if (trigger == TriggerKind.GLOBAL_BOOL) {
-                val gKey = triggerBlock.conditionGlobalKey
-                if (gKey.isBlank()) continue
-                val expected = triggerBlock.conditionBoolValue
-                if (ReactionGlobalsStore.getBool(context, gKey, false) != expected) continue
+            if (onlyRecipeId != null && recipe.id != onlyRecipeId) continue
+            val segments = splitByTriggers(recipe.blocks)
+            for (seg in segments) {
+                if (onlyTriggerBlockId != null && seg.trigger.id != onlyTriggerBlockId) continue
+                if (seg.trigger.triggerKind != trigger) continue
+                if (trigger == TriggerKind.GLOBAL_BOOL) {
+                    val gKey = seg.trigger.conditionGlobalKey
+                    if (gKey.isBlank()) continue
+                    val expected = seg.trigger.conditionBoolValue
+                    if (ReactionGlobalsStore.getBool(context, gKey, false) != expected) continue
+                }
+                if (trigger == TriggerKind.FORMULA) {
+                    if (seg.trigger.triggerFormula.isBlank()) continue
+                    if (!FormulaTriggerEval.isTruthy(context, seg.trigger.triggerFormula)) continue
+                }
+                // Conditions in this segment only (not other segments' bodies)
+                val logicBlocks = listOf(seg.trigger) + seg.body
+                if (!evalLogic(context, logicBlocks, currentPage, batteryPct)) continue
+                val stages = buildStages(seg.body)
+                if (stages.isEmpty()) continue
+                matchedStages.add(stages)
             }
-            if (!evalLogic(context, recipe.blocks, currentPage, batteryPct)) continue
-            val stages = buildStages(recipe.blocks)
-            if (stages.isEmpty()) continue
-            matchedStages.add(stages)
         }
         if (matchedStages.isEmpty()) return
 
         for (stages in matchedStages) {
             beginRun(key)
-            // Props touched by THIS recipe only — Reset must not wipe a parallel recipe.
+            // Props touched by THIS segment only — Reset must not wipe a parallel recipe.
             val touched = mutableSetOf<String>()
             runStages(context, stages, 0, target, openApp, openShortcut, touched) {
                 try { onTransformSettled?.invoke(target) } catch (_: Exception) {}
                 endRun(key)
             }
         }
+    }
+
+    private data class TriggerSegment(
+        val trigger: ReactionBlock,
+        val body: List<ReactionBlock>
+    )
+
+    /**
+     * Split blocks into segments: each TRIGGER followed by the body until the next TRIGGER.
+     * Allows play→hue and stop→reset in the same Animation recipe.
+     */
+    private fun splitByTriggers(blocks: List<ReactionBlock>): List<TriggerSegment> {
+        val out = mutableListOf<TriggerSegment>()
+        var i = 0
+        while (i < blocks.size) {
+            if (blocks[i].type != ReactionBlockType.TRIGGER) {
+                i++
+                continue
+            }
+            val trig = blocks[i]
+            i++
+            val body = mutableListOf<ReactionBlock>()
+            while (i < blocks.size && blocks[i].type != ReactionBlockType.TRIGGER) {
+                body.add(blocks[i])
+                i++
+            }
+            out.add(TriggerSegment(trig, body))
+        }
+        return out
     }
 
     /**
@@ -314,6 +394,8 @@ class ReactionEngine {
                 safeEnd()
             }
             ActionKind.RESET_TRANSFORM -> {
+                // Stop infinite hue/scale/etc. before snapping back
+                cancelAnimsOn(target)
                 // Only restore properties THIS recipe changed — leave parallel recipes alone.
                 val propsToReset = if (touched.isEmpty()) {
                     // Nothing recorded yet (reset-only recipe): full reset as before
@@ -413,6 +495,7 @@ class ReactionEngine {
                     override fun onAnimationEnd(animation: Animator) = safeEnd()
                     override fun onAnimationCancel(animation: Animator) = safeEnd()
                 })
+                trackAnim(target, anim)
                 anim.start()
             }
             ActionKind.ALPHA -> { touched.add("alpha"); animateProp(target, "alpha", b.actionValue.coerceIn(0f, 1f), b, safeEnd) }
@@ -454,8 +537,10 @@ class ReactionEngine {
             }
             override fun onAnimationCancel(animation: Animator) = onEnd()
         })
+        trackAnim(target, anim)
         if (loops < 0) {
             anim.start()
+            // Infinite: release the stage chain so parallel/following recipes can run
             target.postDelayed({ onEnd() }, 16L)
         } else {
             anim.start()
@@ -523,6 +608,7 @@ class ReactionEngine {
             override fun onAnimationEnd(animation: Animator) = onEnd()
             override fun onAnimationCancel(animation: Animator) = onEnd()
         })
+        trackAnim(target, anim)
         anim.start()
     }
 

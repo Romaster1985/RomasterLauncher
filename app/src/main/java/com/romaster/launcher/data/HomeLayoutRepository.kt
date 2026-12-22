@@ -65,6 +65,7 @@ class HomeLayoutRepository(context: Context) {
                 put("drawerIconPath", item.drawerIconPath)
                 put("drawerClickAnim", item.drawerClickAnim)
                 put("gifPath", item.gifPath)
+                put("gifFormula", item.gifFormula)
                 put("gifAspectMode", item.gifAspectMode)
                 put("zOrder", item.zOrder)
                 put("freePlacement", item.freePlacement)
@@ -181,6 +182,7 @@ class HomeLayoutRepository(context: Context) {
                         drawerIconPath = obj.optString("drawerIconPath", ""),
                         drawerClickAnim = obj.optString("drawerClickAnim", ""),
                         gifPath = obj.optString("gifPath", ""),
+                        gifFormula = obj.optString("gifFormula", ""),
                         gifAspectMode = obj.optString("gifAspectMode", "fit"),
                         zOrder = obj.optInt("zOrder", 0),
                         freePlacement = obj.optBoolean("freePlacement", false),

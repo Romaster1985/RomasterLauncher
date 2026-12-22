@@ -581,9 +581,23 @@ object FormulaEngine {
         }
     }
 
-    /** mi(field) — media info (stub in launcher; full support in Live Wallpaper Engine). */
+    /**
+     * mi(field) — now-playing media info (KLWP/KWGT style).
+     * Fields: title, artist, album, package, playing, cover (file path or URI), pos, dur.
+     * Requires notification listener access for [MediaNowPlayingStore].
+     */
     private fun evalMusic(args: String, context: Context?): String {
-        return ""
+        if (context != null) {
+            try {
+                com.romaster.launcher.data.MediaNowPlayingStore.ensureStarted(context)
+            } catch (_: Exception) {}
+        }
+        val field = unquote(args).lowercase(Locale.ROOT).ifBlank { "title" }
+        return try {
+            com.romaster.launcher.data.MediaNowPlayingStore.field(field)
+        } catch (_: Exception) {
+            ""
+        }
     }
 
     /**
@@ -834,9 +848,8 @@ object FormulaEngine {
                 }
                 if (depth == 0) {
                     if (orMode) {
-                        // "|" o " or " (con espacios)
-                        if (c == '|' && !s.regionMatches(i, "||", 0, 2)) {
-                            // single | is OR; skip ||
+                        // "|" / "^" o " or " (con espacios) — ^ = OR estilo KLWP
+                        if ((c == '|' || c == '^') && !s.regionMatches(i, "||", 0, 2)) {
                             out += cur.toString().trim()
                             cur.clear()
                             i++
