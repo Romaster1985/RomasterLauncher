@@ -16,29 +16,49 @@
 
 package com.romaster.launcher.data
 
+import android.content.ContentValues
 import android.content.Context
-import org.json.JSONArray
-import org.json.JSONObject
+import android.database.ContentObserver
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Launcher-wide global bool variables shared by all IMG/GIF reaction recipes.
- * Values persist in SharedPreferences and only emit change events on real transitions.
+ * Global bool variables for reaction recipes.
+ *
+ * Shared with LiveWall Engine via [SharedGlobalsProvider] (ContentResolver +
+ * ContentObserver). Any app with the signature permission can read/write;
+ * there are no listen/write lock modes — both sides edit true/false freely.
  */
 object ReactionGlobalsStore {
 
-    private const val PREFS = "romaster_reaction_globals"
-    private const val KEY_BOOLS = "bool_globals_json"
+    data class GlobalBool(
+        val name: String,
+        var value: Boolean,
+        var updatedAt: Long = 0L,
+    )
 
-    data class GlobalBool(val name: String, var value: Boolean)
+    /** Kept for binary/API compatibility with older call sites; always treated as shared. */
+    enum class SyncMode {
+        SHARED, WRITE, LISTEN;
+
+        fun label(): String = when (this) {
+            SHARED -> "Compartido"
+            WRITE -> "Solo escribe"
+            LISTEN -> "Solo escucha"
+        }
+    }
 
     fun interface OnBoolChanged {
-        /** Called only when [value] is different from the previous stored value. */
         fun onChanged(name: String, value: Boolean)
     }
 
     private val listeners = mutableListOf<OnBoolChanged>()
+    private val bridgeRegistered = AtomicBoolean(false)
+    private var observer: ContentObserver? = null
 
-    @Volatile private var memoryCache: MutableMap<String, Boolean>? = null
+    @Volatile private var cache: MutableMap<String, GlobalBool>? = null
 
     fun addListener(l: OnBoolChanged) {
         synchronized(listeners) {
@@ -58,98 +78,201 @@ object ReactionGlobalsStore {
         }
     }
 
-    private fun ensureCache(context: Context): MutableMap<String, Boolean> {
-        memoryCache?.let { return it }
-        val map = mutableMapOf<String, Boolean>()
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val raw = prefs.getString(KEY_BOOLS, null)
-        if (!raw.isNullOrBlank()) {
-            try {
-                val arr = JSONArray(raw)
-                for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
-                    val name = o.optString("name", "").trim()
-                    if (name.isNotEmpty()) map[name] = o.optBoolean("value", false)
+    private fun queryAll(context: Context): MutableMap<String, GlobalBool> {
+        val out = linkedMapOf<String, GlobalBool>()
+        try {
+            context.contentResolver.query(
+                SharedGlobalsContract.CONTENT_URI,
+                null, null, null, null
+            )?.use { c ->
+                val iName = c.getColumnIndex(SharedGlobalsContract.Columns.NAME)
+                val iVal = c.getColumnIndex(SharedGlobalsContract.Columns.VALUE)
+                val iTs = c.getColumnIndex(SharedGlobalsContract.Columns.UPDATED_AT)
+                while (c.moveToNext()) {
+                    val name = c.getString(iName)?.trim().orEmpty()
+                    if (name.isEmpty()) continue
+                    val value = c.getInt(iVal) != 0
+                    val ts = if (iTs >= 0) c.getLong(iTs) else 0L
+                    out[name] = GlobalBool(name, value, ts)
                 }
-            } catch (_: Exception) {}
+            }
+        } catch (e: Exception) {
+            try { FileLogger.log("SharedGlobals", "query: ${e.message}") } catch (_: Exception) {}
         }
-        memoryCache = map
+        return out
+    }
+
+    private fun ensureCache(context: Context): MutableMap<String, GlobalBool> {
+        cache?.let { return it }
+        val map = queryAll(context)
+        cache = map
         return map
     }
 
-    private fun persist(context: Context, map: Map<String, Boolean>) {
-        val arr = JSONArray()
-        map.forEach { (name, value) ->
-            arr.put(JSONObject().apply {
-                put("name", name)
-                put("value", value)
-            })
+    private fun invalidateAndReload(context: Context) {
+        val prev = cache?.mapValues { it.value.value } ?: emptyMap()
+        val fresh = queryAll(context)
+        cache = fresh
+        for ((name, g) in fresh) {
+            val old = prev[name]
+            if (old != null && old != g.value) {
+                notifyChanged(name, g.value)
+            }
         }
-        // commit() so value is on disk before process is killed on lock
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_BOOLS, arr.toString())
-            .commit()
+        // New keys appearing from peer also matter for list UI; listeners only care about flips
     }
 
     fun listBools(context: Context): MutableList<GlobalBool> {
-        return ensureCache(context).map { GlobalBool(it.key, it.value) }
+        return ensureCache(context).values
             .sortedBy { it.name.lowercase() }
+            .map { it.copy() }
             .toMutableList()
     }
 
     fun getBool(context: Context, name: String, default: Boolean = false): Boolean {
-        return ensureCache(context)[name] ?: default
+        return ensureCache(context)[name]?.value ?: default
     }
 
-    /**
-     * Updates a global bool. Notifies listeners only if the value actually changed.
-     * @return true if the value changed
-     */
-    fun setBool(context: Context, name: String, value: Boolean): Boolean {
+    @Deprecated("Modes removed; always shared")
+    fun getSyncMode(context: Context, name: String): SyncMode = SyncMode.SHARED
+
+    @Deprecated("Modes removed; no-op")
+    fun setSyncMode(context: Context, name: String, mode: SyncMode) {
+        // no-op — both apps always share freely
+    }
+
+    fun setBool(
+        context: Context,
+        name: String,
+        value: Boolean,
+        fromRemote: Boolean = false,
+    ): Boolean {
         val n = name.trim()
         if (n.isEmpty()) return false
         val map = ensureCache(context)
-        val prev = map[n]
-        if (prev != null && prev == value) {
-            return false // no change — do NOT notify (prevents unlock / redraw re-fires)
+        val existing = map[n]
+        if (existing != null && existing.value == value) return false
+        if (existing == null) {
+            return addBool(context, n, value)
         }
-        map[n] = value
-        persist(context, map)
-        notifyChanged(n, value)
-        return true
+        val values = ContentValues().apply {
+            put(SharedGlobalsContract.Columns.VALUE, if (value) 1 else 0)
+        }
+        return try {
+            val rows = context.contentResolver.update(
+                SharedGlobalsContract.itemUri(n), values, null, null
+            )
+            cache = null
+            ensureCache(context)
+            if (rows > 0) {
+                notifyChanged(n, value)
+                true
+            } else false
+        } catch (e: Exception) {
+            try { FileLogger.log("SharedGlobals", "setBool: ${e.message}") } catch (_: Exception) {}
+            false
+        }
     }
 
-    fun addBool(context: Context, name: String, initial: Boolean): Boolean {
+    fun addBool(
+        context: Context,
+        name: String,
+        initial: Boolean,
+        mode: SyncMode = SyncMode.SHARED,
+    ): Boolean {
         val n = name.trim()
         if (n.isEmpty()) return false
         val map = ensureCache(context)
         if (map.keys.any { it.equals(n, ignoreCase = true) }) return false
-        map[n] = initial
-        persist(context, map)
-        // Creating a var does not fire triggers (only true transitions of existing flow)
-        return true
-    }
-
-    fun deleteBool(context: Context, name: String) {
-        val map = ensureCache(context)
-        if (map.remove(name) != null) {
-            persist(context, map)
+        val values = ContentValues().apply {
+            put(SharedGlobalsContract.Columns.NAME, n)
+            put(SharedGlobalsContract.Columns.VALUE, if (initial) 1 else 0)
+            // Owner is informational only (who created); both apps can edit
+            put(SharedGlobalsContract.Columns.OWNER, SharedGlobalsContract.OWNER_LAUNCHER)
+        }
+        return try {
+            val uri = context.contentResolver.insert(SharedGlobalsContract.CONTENT_URI, values)
+            cache = null
+            ensureCache(context)
+            uri != null
+        } catch (e: Exception) {
+            try { FileLogger.log("SharedGlobals", "addBool: ${e.message}") } catch (_: Exception) {}
+            false
         }
     }
 
-    /** Reload cache from disk (e.g. after process restore). Does not notify. */
-    fun reloadFromDisk(context: Context) {
-        memoryCache = null
+    fun deleteBool(context: Context, name: String) {
+        val n = name.trim()
+        if (n.isEmpty()) return
+        try {
+            context.contentResolver.delete(SharedGlobalsContract.itemUri(n), null, null)
+        } catch (_: Exception) {}
+        cache = null
         ensureCache(context)
     }
 
-    /** Wipe all globals from memory and disk (factory reset). */
-    fun clearAll(context: Context) {
-        memoryCache = mutableMapOf()
-        try {
-            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().commit()
-        } catch (_: Exception) {}
+    fun reloadFromDisk(context: Context) {
+        cache = null
+        ensureCache(context)
     }
 
+    fun syncFromShared(context: Context, notify: Boolean = true): Int {
+        val before = cache?.mapValues { it.value.value }
+        cache = null
+        ensureCache(context)
+        if (notify && before != null) {
+            val after = cache ?: return 0
+            var n = 0
+            for ((name, g) in after) {
+                val old = before[name]
+                if (old != null && old != g.value) {
+                    notifyChanged(name, g.value)
+                    n++
+                }
+            }
+            return n
+        }
+        return 0
+    }
+
+    fun clearAll(context: Context) {
+        try {
+            val all = queryAll(context).keys.toList()
+            for (name in all) {
+                context.contentResolver.delete(SharedGlobalsContract.itemUri(name), null, null)
+            }
+        } catch (_: Exception) {}
+        cache = null
+    }
+
+    fun ensureBridgeRegistered(context: Context) {
+        if (!bridgeRegistered.compareAndSet(false, true)) return
+        val appCtx = context.applicationContext
+        val obs = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                onChange(selfChange, null)
+            }
+            override fun onChange(selfChange: Boolean, uri: Uri?) {
+                try {
+                    invalidateAndReload(appCtx)
+                } catch (_: Exception) {}
+            }
+        }
+        observer = obs
+        try {
+            appCtx.contentResolver.registerContentObserver(
+                SharedGlobalsContract.CONTENT_URI,
+                true,
+                obs
+            )
+        } catch (e: Exception) {
+            bridgeRegistered.set(false)
+            observer = null
+            try { FileLogger.log("SharedGlobals", "observer: ${e.message}") } catch (_: Exception) {}
+        }
+        try {
+            cache = null
+            ensureCache(appCtx)
+        } catch (_: Exception) {}
+    }
 }

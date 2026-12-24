@@ -21,6 +21,7 @@ import com.romaster.launcher.data.AppRepository
 import com.romaster.launcher.data.HomeLayoutRepository
 import com.romaster.launcher.data.IconCache
 import com.romaster.launcher.data.IconPackManager
+import com.romaster.launcher.data.ReactionGlobalsStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -49,6 +50,11 @@ class RomasterApp : Application() {
         iconPackManager = IconPackManager(this)
         appRepository = AppRepository(this)
         homeLayoutRepository = HomeLayoutRepository(this)
+        // Cross-app Global bool bridge with LiveWall Engine (Documents + broadcast)
+        try {
+            ReactionGlobalsStore.ensureBridgeRegistered(this)
+        } catch (_: Exception) {
+        }
         // Warm the app list + icons as soon as the process starts so HomeActivity
         // can paint without waiting on PackageManager on first (or cold) resume.
         appScope.launch {
@@ -58,6 +64,10 @@ class RomasterApp : Application() {
             }
             try {
                 appRepository.loadApps(force = false)
+            } catch (_: Exception) {
+            }
+            try {
+                ReactionGlobalsStore.syncFromShared(this@RomasterApp, notify = false)
             } catch (_: Exception) {
             }
         }

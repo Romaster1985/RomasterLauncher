@@ -1321,7 +1321,7 @@ class ReactionEditorDialog(
             .show()
     }
 
-    private fun showGlobalsList() {
+private fun showGlobalsList() {
         val list = ReactionGlobalsStore.listBools(context)
         if (list.isEmpty()) {
             Toast.makeText(context, "No hay variables globales", Toast.LENGTH_SHORT).show()
@@ -1357,7 +1357,7 @@ class ReactionEditorDialog(
             .show()
     }
 
-    // ─── App picker ────────────────────────────────────────────────────
+    // ─── App picker
 
     private data class AppRow(
         val label: String,

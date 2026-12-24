@@ -16952,14 +16952,18 @@ class HomeActivity : AppCompatActivity() {
 
         try {
             if (!softWarmEarly) {
-                // Cold / after settings / after screen-off: reload globals from disk
+                // Cold / after settings / after screen-off: reload globals from disk + shared file
                 ReactionGlobalsStore.reloadFromDisk(this)
                 reactionEngine.clearAllRunning()
+            } else {
+                // Soft resume: merge shared globals (LiveWall may have written while away)
+                try { ReactionGlobalsStore.syncFromShared(this, notify = true) } catch (_: Exception) {}
             }
             // Grace window: ignore global-bool fires right after unlock/resume
             globalTriggerGraceUntil = android.os.SystemClock.elapsedRealtime() +
                 (if (softWarmEarly) 400L else 1200L)
             ReactionGlobalsStore.addListener(globalBoolListener)
+            try { ReactionGlobalsStore.ensureBridgeRegistered(this) } catch (_: Exception) {}
         } catch (_: Exception) {}
         try {
             ensureFormulaTriggerWatch()
