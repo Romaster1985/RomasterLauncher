@@ -92,6 +92,10 @@ object FileLogger {
                 append(t.javaClass.simpleName)
                 append(": ")
                 append(t.message ?: "")
+                try {
+                    append("\n")
+                    append(android.util.Log.getStackTraceString(t))
+                } catch (_: Exception) {}
             }
         }
         try {
@@ -99,7 +103,15 @@ object FileLogger {
         } catch (_: Exception) {}
         io.execute {
             try {
-                val dir = logDir
+                var dir = logDir
+                if (dir == null) {
+                    // Late init race: try app files fallback without Context
+                    try {
+                        val docs = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+                        dir = File(docs, "romaster_logs")
+                        if (!dir.exists()) dir.mkdirs()
+                    } catch (_: Exception) {}
+                }
                 if (dir != null) appendLine(dir, line)
             } catch (_: Exception) {}
         }

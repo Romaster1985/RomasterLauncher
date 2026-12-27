@@ -253,6 +253,8 @@ class HomeActivity : AppCompatActivity() {
     private var incomingPageLayer: FrameLayout? = null
     private var dualTransitionDir = 0 // -1 next (finger left), +1 prev (finger right)
     private var dualTransitionActive = false
+    /** Prefetched off-screen page layers (not attached). Key = screen index. */
+    private val pageLayerCache = android.util.SparseArray<FrameLayout>()
     /** Nova-style page scrubber above the dock / drawer button */
     private var pageStripHost: FrameLayout? = null
     private var pageStripTrack: View? = null
@@ -513,6 +515,22 @@ class HomeActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         FileLogger.init(this)
+        try {
+            val prev = Thread.getDefaultUncaughtExceptionHandler()
+            Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+                try {
+                    FileLogger.e(
+                        "CRASH",
+                        "Uncaught on ${thread.name}: ${throwable.javaClass.name}: ${throwable.message}",
+                        throwable
+                    )
+                    // Flush-ish: short sleep so executor can write
+                    try { Thread.sleep(250) } catch (_: Exception) {}
+                } catch (_: Exception) {}
+                try { prev?.uncaughtException(thread, throwable) } catch (_: Exception) {}
+            }
+        } catch (_: Exception) {}
+        FileLogger.log("Boot", "HomeActivity onCreate — FileLogger ENABLED")
         FileLogger.log("Lifecycle", "onCreate")
         binding = ActivityHomeBinding.inflate(layoutInflater)
         setContentView(binding.root)
@@ -789,9 +807,23 @@ class HomeActivity : AppCompatActivity() {
                         // First stable paint: measure for real (locks settled cell size)
                         calculateMetrics(force = settledCellWidth <= 1f)
                         if (cellWidth <= 1f || cellHeight <= 1f) return
-                        renderDesktop()
-                        renderDock()
+                        // Frame 1: icons / folders / drawer shortcuts only — home feels instant
+                        desktopNeedsFullRender = true
+                        try {
+                            renderDesktop(includeHeavyWidgets = false)
+                        } catch (_: Exception) {
+                            try { renderDesktop(includeHeavyWidgets = true) } catch (_: Exception) {}
+                        }
+                        try { renderDock() } catch (_: Exception) {}
                         desktopNeedsFullRender = false
+                        // Frame 2: bind heavy widgets without tearing down icons (salvage path)
+                        binding.desktopContainer.post {
+                            try {
+                                if (cellWidth > 1f) {
+                                    renderDesktop(includeHeavyWidgets = true)
+                                }
+                            } catch (_: Exception) {}
+                        }
                     }
                     if (binding.desktopContainer.width > 0 && binding.bottomBar.height > 0) {
                         doPaint()
@@ -827,6 +859,22 @@ class HomeActivity : AppCompatActivity() {
                 try { seedDefaultLayoutIfNeeded() } catch (_: Exception) {}
                 if (allApps.isNotEmpty()) {
                     try { pruneAllFolders() } catch (_: Exception) {}
+                    // Drop desktop/dock shortcuts for apps no longer installed
+                    try {
+                        val live = allApps.map { it.packageName }.toHashSet()
+                        val ghosts = (homeItems + dockItems)
+                            .filter { hi ->
+                                !hi.isAnyWidget &&
+                                    !hi.isFolder &&
+                                    !hi.isDrawerShortcut &&
+                                    hi.packageName.isNotBlank() &&
+                                    !hi.packageName.startsWith("com.romaster.launcher.") &&
+                                    hi.packageName !in live
+                            }
+                            .map { it.packageName }
+                            .toSet()
+                        if (ghosts.isNotEmpty()) purgePackagesFromLayout(ghosts)
+                    } catch (_: Exception) {}
                 }
                 if (::drawerAdapter.isInitialized) {
                     submitDrawerApps(list)
@@ -837,10 +885,12 @@ class HomeActivity : AppCompatActivity() {
                     // Dock may have been enabled by seed — reflect visibility
                     if (prefs.showDock) binding.dockArea.visibility = View.VISIBLE
                     desktopNeedsFullRender = true
-                    calculateMetrics(force = settledCellWidth <= 1f)
+                    // Force remeasure after dock chrome is final so icons are not "elevated"
+                    calculateMetrics(force = true)
                     renderDesktop()
                     renderDock()
                     desktopNeedsFullRender = false
+                    try { correctGridIfSnapshotTooTall() } catch (_: Exception) {}
                 }
             }
             try {
@@ -1223,7 +1273,11 @@ class HomeActivity : AppCompatActivity() {
         }
     }
 
-    private fun renderDesktop() {
+    /**
+     * @param includeHeavyWidgets false = first cold-start frame (icons/folders/shortcuts only).
+     *        Heavy hosts (system widgets, stacks, gif, modular, clock, assembled) bind on the next frame.
+     */
+    private fun renderDesktop(includeHeavyWidgets: Boolean = true) {
         val container = binding.desktopContainer
         if (appByKey.isEmpty() && allApps.isNotEmpty()) rebuildAppIndex()
         // Use locked metrics when available so page changes don't reflow the grid
@@ -1239,6 +1293,24 @@ class HomeActivity : AppCompatActivity() {
         }
         val wasDragging = dropOverlay != null && draggingApp != null
         snapshotVisibleGifAnimStates(container)
+        // ── View pool (widgets only) ──
+        // Never salvage icons/folders/shortcuts: they are cheap and must pick up
+        // icon-pack / label changes on phase-2 load and folder rebuilds.
+        // Salvage only when soft re-render; full render (cold start, pack switch)
+        // always creates fresh chrome so grid + pack apply correctly.
+        val salvage = linkedMapOf<String, android.view.View>()
+        // Soft re-render only: keep widget trees. Icons are always recreated below.
+        val allowWidgetSalvage = !desktopNeedsFullRender && !isOverviewMode
+        if (desktopNeedsFullRender || isOverviewMode) {
+            try { pageLayerCache.clear() } catch (_: Exception) {}
+        }
+        if (allowWidgetSalvage) {
+            for (i in 0 until container.childCount) {
+                val c = container.getChildAt(i) ?: continue
+                val id = c.tag as? String
+                if (!id.isNullOrEmpty()) salvage[id] = c
+            }
+        }
         container.removeAllViews()
         dropOverlay = null
         if (!(isOverviewMode && currentPage >= prefs.pageCount)) {
@@ -1262,8 +1334,9 @@ class HomeActivity : AppCompatActivity() {
             if (draggingHomeItem?.id == item.id) continue
             when {
                 item.isWidgetStack -> {
+                    if (!includeHeavyWidgets) continue
                     if (!item.freePlacement && clampItemToGrid(item)) needSaveClamp = true
-                    val sv = createWidgetStackView(item) ?: continue
+                    val sv = salvage.remove(item.id) ?: createWidgetStackView(item) ?: continue
                     val sw: Int
                     val sh: Int
                     if (item.freePlacement) {
@@ -1281,8 +1354,9 @@ class HomeActivity : AppCompatActivity() {
                     positionWidget(sv, item)
                 }
                 item.isGifWidget -> {
+                    if (!includeHeavyWidgets) continue
                     if (!item.freePlacement && clampItemToGrid(item)) needSaveClamp = true
-                    val gv = createGifWidgetView(item) ?: continue
+                    val gv = salvage.remove(item.id) ?: createGifWidgetView(item) ?: continue
                     val gw: Int
                     val gh: Int
                     if (item.freePlacement) {
@@ -1300,8 +1374,9 @@ class HomeActivity : AppCompatActivity() {
                     positionWidget(gv, item)
                 }
                 item.isClockWidget -> {
+                    if (!includeHeavyWidgets) continue
                     if (!item.freePlacement && clampItemToGrid(item)) needSaveClamp = true
-                    val cv = createClockWidgetView(item) ?: continue
+                    val cv = salvage.remove(item.id) ?: createClockWidgetView(item) ?: continue
                     val rect = if (item.freePlacement) {
                         val fb = gridRect(item.cellX, item.cellY, item.spanX.coerceAtLeast(1), item.spanY.coerceAtLeast(1))
                         android.graphics.Rect(0, 0,
@@ -1316,8 +1391,9 @@ class HomeActivity : AppCompatActivity() {
                     positionWidget(cv, item)
                 }
                 item.isModularWidget -> {
+                    if (!includeHeavyWidgets) continue
                     if (!item.freePlacement && clampItemToGrid(item)) needSaveClamp = true
-                    val mv = createModularWidgetView(item) ?: continue
+                    val mv = salvage.remove(item.id) ?: createModularWidgetView(item) ?: continue
                     val rect = if (item.freePlacement) {
                         val fb = gridRect(item.cellX, item.cellY, item.spanX.coerceAtLeast(1), item.spanY.coerceAtLeast(1))
                         android.graphics.Rect(0, 0,
@@ -1332,8 +1408,9 @@ class HomeActivity : AppCompatActivity() {
                     positionWidget(mv, item)
                 }
                 item.isAssembledWidget -> {
+                    if (!includeHeavyWidgets) continue
                     if (!item.freePlacement && clampItemToGrid(item)) needSaveClamp = true
-                    val av = createAssembledWidgetView(item) ?: continue
+                    val av = salvage.remove(item.id) ?: createAssembledWidgetView(item) ?: continue
                     val rect = if (item.freePlacement) {
                         val fb = gridRect(item.cellX, item.cellY, item.spanX.coerceAtLeast(1), item.spanY.coerceAtLeast(1))
                         android.graphics.Rect(0, 0,
@@ -1348,8 +1425,9 @@ class HomeActivity : AppCompatActivity() {
                     positionWidget(av, item)
                 }
                 item.isWidget -> {
+                    if (!includeHeavyWidgets) continue
                     if (!item.freePlacement && clampItemToGrid(item)) needSaveClamp = true
-                    val wv = createWidgetView(item) ?: continue
+                    val wv = salvage.remove(item.id) ?: createWidgetView(item) ?: continue
                     val ww: Int
                     val wh: Int
                     if (item.freePlacement) {
@@ -1383,6 +1461,10 @@ class HomeActivity : AppCompatActivity() {
                     container.addView(iconView)
                 }
             }
+        }
+        // Detach unused salvaged views (widget hosts stay in widgetHostViews map)
+        for ((_, v) in salvage) {
+            try { (v.parent as? android.view.ViewGroup)?.removeView(v) } catch (_: Exception) {}
         }
         if (needSaveClamp) saveAllItems()
 
@@ -2019,13 +2101,65 @@ class HomeActivity : AppCompatActivity() {
     }
 
 
+    /**
+     * Detach the settings placement overlay without re-entering onTouch.
+     * Must clear the touch listener BEFORE removeView — otherwise Android's
+     * cancelAndClearTouchTargets delivers CANCEL into the same listener which
+     * calls removeView again → StackOverflowError.
+     */
+    private fun dismissDrawerPlacementOverlaySafely() {
+        val ov = drawerPlacementOverlay ?: return
+        drawerPlacementOverlay = null
+        try {
+            // Clear listeners first so detach cannot re-enter onTouch
+            try { ov.setOnClickListener(null) } catch (_: Exception) {}
+            try {
+                // Walk children (iconView had the OnTouchListener)
+                fun clearDeep(v: android.view.View) {
+                    try { v.setOnTouchListener(null) } catch (_: Exception) {}
+                    try { v.setOnClickListener(null) } catch (_: Exception) {}
+                    if (v is ViewGroup) {
+                        for (i in 0 until v.childCount) clearDeep(v.getChildAt(i))
+                    }
+                }
+                clearDeep(ov)
+            } catch (_: Exception) {}
+            val parent = ov.parent as? ViewGroup
+            if (parent != null) {
+                // Post so we are not inside a touch dispatch stack
+                try {
+                    parent.post {
+                        try {
+                            if (ov.parent === parent) parent.removeView(ov)
+                        } catch (_: Exception) {}
+                    }
+                } catch (_: Exception) {
+                    try { parent.removeView(ov) } catch (_: Exception) {}
+                }
+            }
+            FileLogger.log("DrawerPlace", "placement overlay dismissed safely")
+        } catch (e: Exception) {
+            try { FileLogger.e("DrawerPlace", "dismiss overlay failed", e) } catch (_: Exception) {}
+        }
+    }
+
     /** Settings chose "Ícono" mode → show Nova-style long-press-to-place dialog. */
     private fun maybeOpenDrawerWidgetsFromSettings() {
         if (!prefs.pendingOpenDrawerWidgets) return
         prefs.pendingOpenDrawerWidgets = false
         binding.homeRoot.post {
-            if (isOverviewMode) exitOverviewMode()
-            showDrawerShortcutPlacementDialog()
+            try {
+                if (isOverviewMode) exitOverviewMode()
+                if (cellWidth <= 1f || cellHeight <= 1f) {
+                    try { calculateMetrics(force = settledCellWidth <= 1f) } catch (_: Exception) {}
+                }
+                showDrawerShortcutPlacementDialog()
+            } catch (e: Exception) {
+                try { FileLogger.e("DrawerPlace", "placement dialog failed", e) } catch (_: Exception) {}
+                try {
+                    Toast.makeText(this, "No se pudo abrir el colocador del cajón", Toast.LENGTH_SHORT).show()
+                } catch (_: Exception) {}
+            }
         }
     }
 
@@ -2114,8 +2248,7 @@ class HomeActivity : AppCompatActivity() {
             gravity = Gravity.END
             setPadding(0, (20 * density).toInt(), (8 * density).toInt(), 0)
             setOnClickListener {
-                (overlay.parent as? ViewGroup)?.removeView(overlay)
-                if (drawerPlacementOverlay === overlay) drawerPlacementOverlay = null
+                dismissDrawerPlacementOverlaySafely()
             }
         }
         card.addView(cancelBtn)
@@ -2134,16 +2267,29 @@ class HomeActivity : AppCompatActivity() {
         val arm = Runnable {
             if (dragStarted) return@Runnable
             armed = true
+            FileLogger.log("DrawerPlace", "long-press armed — starting custom drag")
             try { iconView.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS) } catch (_: Exception) {}
             // Hide UI but keep overlay as touch target so the pointer stream is not cancelled
             card.visibility = View.INVISIBLE
             overlay.setBackgroundColor(0x00000000)
+            // Keep overlay in tree as touch host until cleanupDrag dismisses it,
+            // but do not treat outside taps as cancel once drag has started.
+            try { overlay.isClickable = false } catch (_: Exception) {}
             val seed = lastEv
             if (seed != null) {
-                startCustomWidgetDragFromPicker("drawer", 1, 1, seed)
-                dragStarted = true
-                moveDragShadow(seed.rawX, seed.rawY)
-                updateDropHighlight(seed.rawX, seed.rawY)
+                try {
+                    startCustomWidgetDragFromPicker("drawer", 1, 1, seed)
+                    dragStarted = true
+                    moveDragShadow(seed.rawX, seed.rawY)
+                    updateDropHighlight(seed.rawX, seed.rawY)
+                    FileLogger.log("DrawerPlace", "custom drag started ok")
+                } catch (e: Exception) {
+                    FileLogger.e("DrawerPlace", "startCustomWidgetDragFromPicker failed", e)
+                    dragStarted = false
+                    armed = false
+                }
+            } else {
+                FileLogger.w("DrawerPlace", "arm with null seed MotionEvent")
             }
         }
         iconView.setOnTouchListener { v, ev ->
@@ -2178,13 +2324,42 @@ class HomeActivity : AppCompatActivity() {
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     v.handler?.removeCallbacks(arm)
-                    if (dragStarted) {
-                        endDrag(ev.rawX, ev.rawY)
-                    }
-                    (overlay.parent as? ViewGroup)?.removeView(overlay)
-                    if (drawerPlacementOverlay === overlay) drawerPlacementOverlay = null
-                    lastEv?.recycle()
+                    val rx = ev.rawX
+                    val ry = ev.rawY
+                    val didDrag = dragStarted
+                    val isCancel = ev.actionMasked == MotionEvent.ACTION_CANCEL
+                    try { lastEv?.recycle() } catch (_: Exception) {}
                     lastEv = null
+                    armed = false
+                    dragStarted = false
+                    // Clear THIS listener immediately so removeView cannot re-enter us
+                    try { v.setOnTouchListener(null) } catch (_: Exception) {}
+                    FileLogger.log(
+                        "DrawerPlace",
+                        "overlay UP cancel=$isCancel didDrag=$didDrag raw=${rx.toInt()},${ry.toInt()}"
+                    )
+                    // NEVER removeView while still inside this onTouch — post it
+                    binding.homeRoot.post {
+                        try { dismissDrawerPlacementOverlaySafely() } catch (_: Exception) {}
+                        if (didDrag && !isCancel) {
+                            FileLogger.log("DrawerPlace", "posted endDrag begin")
+                            try {
+                                endDrag(rx, ry)
+                                FileLogger.log(
+                                    "DrawerPlace",
+                                    "posted endDrag done dragApp=${draggingApp} " +
+                                        "homeDrawerCount=${homeItems.count { it.isDrawerShortcut }} " +
+                                        "dockDrawerCount=${dockItems.count { it.isDrawerShortcut }}"
+                                )
+                            } catch (e: Exception) {
+                                try { FileLogger.e("DrawerPlace", "endDrag after place failed", e) } catch (_: Exception) {}
+                                try { cleanupDrag() } catch (_: Exception) {}
+                            }
+                        } else if (didDrag) {
+                            try { cleanupDrag() } catch (_: Exception) {}
+                            FileLogger.log("DrawerPlace", "cancelled drag cleaned")
+                        }
+                    }
                     true
                 }
                 else -> false
@@ -2193,14 +2368,14 @@ class HomeActivity : AppCompatActivity() {
         // Taps outside card cancel
         overlay.setOnClickListener {
             if (!dragStarted && !armed) {
-                (overlay.parent as? ViewGroup)?.removeView(overlay)
-                if (drawerPlacementOverlay === overlay) drawerPlacementOverlay = null
+                dismissDrawerPlacementOverlaySafely()
             }
         }
     }
 
 
     private fun openDrawerAnimated() {
+        FileLogger.log("DrawerPlace", "openDrawerAnimated begin isOpen=$isDrawerOpen")
         // Cold-start: drawer may open before phase-2 icons; always bind current list
         if (::drawerAdapter.isInitialized && allApps.isNotEmpty()) {
             try { submitDrawerApps(allApps) } catch (_: Exception) {}
@@ -2434,6 +2609,20 @@ class HomeActivity : AppCompatActivity() {
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            try {
+                FileLogger.log(
+                    "Touch",
+                    "DOWN raw=${ev.rawX.toInt()},${ev.rawY.toInt()} " +
+                        "dragApp=${draggingApp?.packageName} dragItem=${draggingHomeItem?.id} " +
+                        "custom=${pendingDragCustomType} shadow=${dragShadow != null} " +
+                        "overlay=${dropOverlay != null} placeOv=${drawerPlacementOverlay != null} " +
+                        "lp=$iconLongPressActive suppressI=$suppressIconInteractions " +
+                        "suppressE=$suppressEmptyLongPress popup=${currentPopup != null} " +
+                        "drawerOpen=$isDrawerOpen folder=${folderOverlay != null}"
+                )
+            } catch (_: Exception) {}
+        }
         // ── Widget resize in progress: block drawer / page / notification gestures ──
         // Handles still receive the event via the normal child dispatch path.
         if (resizingWidgetId != null) {
@@ -2688,7 +2877,13 @@ class HomeActivity : AppCompatActivity() {
                 }
             }
         }
-        return super.dispatchTouchEvent(ev)
+        try {
+            return super.dispatchTouchEvent(ev)
+        } catch (e: Exception) {
+            FileLogger.e("Touch", "super.dispatchTouchEvent crashed action=${ev.actionMasked}", e)
+            try { cleanupDrag() } catch (_: Exception) {}
+            return true
+        }
     }
 
     private fun resetDesktopTransforms() {
@@ -2803,6 +2998,24 @@ class HomeActivity : AppCompatActivity() {
         }
         resetDesktopTransforms()
         try { showPageStrip(currentPage.toFloat(), animateHide = true) } catch (_: Exception) {}
+        // After page settles OR swipe is cancelled back to origin: always resume
+        // GIFs + formula reactions on the page that is actually visible now.
+        // (Previously only keepIncoming=true resumed → cancelled swipes left
+        //  hue-roll / GIFs frozen until a full page change.)
+        binding.desktopContainer.post {
+            try { resumeVisiblePageEffects(prefetch = keepIncoming) } catch (_: Exception) {}
+        }
+    }
+
+    /** Restart GIFs and level-true formula reactions on the current desktop page. */
+    private fun resumeVisiblePageEffects(prefetch: Boolean = true) {
+        if (!::binding.isInitialized) return
+        try { resumeGifsUnder(binding.desktopContainer) } catch (_: Exception) {}
+        try { resumeAllVisibleFormulaTriggers() } catch (_: Exception) {}
+        try { pulseModularTicks(secondsOnly = false) } catch (_: Exception) {}
+        if (prefetch) {
+            try { schedulePagePrefetch() } catch (_: Exception) {}
+        }
     }
 
     /** Build a page layer with icons for a given screen index */
@@ -2899,6 +3112,116 @@ class HomeActivity : AppCompatActivity() {
         }
     }
 
+
+
+    private fun clearPageLayerCache() {
+        try { pageLayerCache.clear() } catch (_: Exception) {}
+    }
+
+    /**
+     * Prefer a prefetched layer for [screen]; otherwise build now.
+     * Consumed layers are removed from the cache (they will be parented).
+     */
+    private fun takePageLayer(screen: Int): FrameLayout {
+        val cached = try { pageLayerCache.get(screen) } catch (_: Exception) { null }
+        if (cached != null) {
+            pageLayerCache.remove(screen)
+            // If somehow still attached, abandon cache entry
+            if (cached.parent == null) {
+                try { pauseHeavyEffectsUnder(cached) } catch (_: Exception) {}
+                return cached
+            }
+        }
+        val built = buildPageLayer(screen)
+        try { pauseHeavyEffectsUnder(built) } catch (_: Exception) {}
+        return built
+    }
+
+    /** Idle-time prefetch of neighbor pages so the next swipe is instant. */
+    private fun schedulePagePrefetch() {
+        if (!::binding.isInitialized) return
+        if (isOverviewMode || dualTransitionActive || pageSwipeActive) return
+        val page = currentPage
+        val max = (prefs.pageCount - 1).coerceAtLeast(0)
+        val neighbors = listOf(page - 1, page + 1).filter { it in 0..max }
+        binding.homeRoot.post {
+            if (dualTransitionActive || pageSwipeActive || isOverviewMode) return@post
+            for (s in neighbors) {
+                if (pageLayerCache.get(s) != null) continue
+                try {
+                    val layer = buildPageLayer(s)
+                    pauseHeavyEffectsUnder(layer)
+                    pageLayerCache.put(s, layer)
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    /**
+     * Replace only desktop/dock icon views whose package is in [dirty].
+     * Widgets are left untouched (no host recreate).
+     */
+    private fun refreshIconsForPackages(dirty: Set<String>) {
+        if (dirty.isEmpty() || !::binding.isInitialized) return
+        val page = currentPage
+        val container = binding.desktopContainer
+        fun replaceAt(item: HomeItem, parent: android.view.ViewGroup) {
+            var old: android.view.View? = null
+            var idx = -1
+            for (i in 0 until parent.childCount) {
+                val c = parent.getChildAt(i) ?: continue
+                if (c.tag == item.id) {
+                    old = c
+                    idx = i
+                    break
+                }
+            }
+            val neu = when {
+                item.isFolder -> createFolderIconView(item)
+                item.isDrawerShortcut -> createDrawerShortcutView(item, forDock = item.isDock)
+                else -> {
+                    val app = findApp(item.packageName, item.activityName) ?: return
+                    if (item.isDock) {
+                        // dock uses different creator path via renderDock items; fallback desktop-style
+                        createDesktopIconView(app, item)
+                    } else {
+                        createDesktopIconView(app, item)
+                    }
+                }
+            }
+            if (old != null) {
+                try { parent.removeView(old) } catch (_: Exception) {}
+            }
+            if (item.isDock) {
+                // Dock layout is managed by renderDock; skip in-place if complex
+                return
+            }
+            positionIcon(neu, item.cellX, item.cellY)
+            try {
+                if (idx >= 0) parent.addView(neu, idx.coerceAtMost(parent.childCount))
+                else parent.addView(neu)
+            } catch (_: Exception) {
+                try { parent.addView(neu) } catch (_: Exception) {}
+            }
+        }
+        val desktopAffected = homeItems.filter { hi ->
+            !hi.isDock && hi.screen == page && (
+                hi.packageName in dirty ||
+                    (hi.isFolder && hi.folderMembers.any { it.packageName in dirty })
+                )
+        }
+        for (item in desktopAffected) {
+            try { replaceAt(item, container) } catch (_: Exception) {}
+        }
+        // Dock: cheapest correct path is partial renderDock (icons only, few items)
+        val dockHit = dockItems.any {
+            it.packageName in dirty ||
+                (it.isFolder && it.folderMembers.any { m -> m.packageName in dirty })
+        }
+        if (dockHit) {
+            try { renderDock() } catch (_: Exception) {}
+        }
+    }
 
     private fun buildPageLayer(screen: Int): FrameLayout {
         val layer = FrameLayout(this).apply {
@@ -3008,7 +3331,10 @@ class HomeActivity : AppCompatActivity() {
         if (dest == currentPage && !isOverviewMode) return
         // Allow overview virtual page
 
-        // Pack existing children into outgoing
+        // Pause hue/GIF on the page we're leaving — free main thread for the swipe
+        try { pauseHeavyEffectsUnder(container) } catch (_: Exception) {}
+
+        // Pack existing children into outgoing (no rebuild of origin page)
         val outgoing = FrameLayout(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -3023,29 +3349,29 @@ class HomeActivity : AppCompatActivity() {
         }
         container.addView(outgoing)
 
-        val incoming = buildPageLayer(dest)
+        val incoming = takePageLayer(dest)
         // If overview add-page screen
         if (isOverviewMode && dest >= prefs.pageCount) {
             // empty incoming is fine
         }
         container.addView(incoming)
 
-        // Camera setup
         val w = container.width.toFloat().coerceAtLeast(1f)
-        val cam = 16 * resources.displayMetrics.density * w
-        outgoing.cameraDistance = cam
-        incoming.cameraDistance = cam
+        val effect = if (isOverviewMode) "simple" else prefs.pageTransition
+        val needs3d = effect !in setOf("none", "simple", "fade", "slide")
+        if (needs3d) {
+            val cam = 16 * resources.displayMetrics.density * w
+            outgoing.cameraDistance = cam
+            incoming.cameraDistance = cam
+            try {
+                outgoing.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                incoming.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            } catch (_: Exception) {}
+        }
         outgoing.pivotX = w / 2f
         outgoing.pivotY = container.height / 2f
         incoming.pivotX = w / 2f
         incoming.pivotY = container.height / 2f
-        try {
-            outgoing.setLayerType(View.LAYER_TYPE_HARDWARE, null)
-            incoming.setLayerType(View.LAYER_TYPE_HARDWARE, null)
-        } catch (_: Exception) {}
-
-        // Initial incoming state (hidden to the side / rotated)
-        val effect = if (isOverviewMode) "simple" else prefs.pageTransition
         setLayerProgress(outgoing, incoming, progress = 0f, pageDelta = dir, effect = effect)
 
         outgoingPageLayer = outgoing
@@ -3551,6 +3877,10 @@ class HomeActivity : AppCompatActivity() {
                 binding.desktopContainer.animate()
                     .translationX(0f).alpha(1f)
                     .setDuration(160).setInterpolator(DecelerateInterpolator()).start()
+                // No dual layers were built, but ensure effects are not left paused
+                binding.desktopContainer.post {
+                    try { resumeVisiblePageEffects(prefetch = false) } catch (_: Exception) {}
+                }
             }
             if (isOverviewMode) softUpdateOverviewChrome()
             return
@@ -4105,10 +4435,12 @@ class HomeActivity : AppCompatActivity() {
             if (inDock) {
                 // Placeable drawer shortcut dropped on the dock
                 if (pendingDragCustomType == "drawer") {
+                    FileLogger.log("DrawerPlace", "endDrag → dock insert")
                     pendingDragCustomType = null
                     val insertAt = dockDropIndex(rawX)
                     placeDrawerShortcutOnDock(insertAt)
                     cleanupDrag()
+                    FileLogger.log("DrawerPlace", "endDrag dock place done")
                     return
                 }
                 draggingHomeItem?.let { item ->
@@ -4214,7 +4546,11 @@ class HomeActivity : AppCompatActivity() {
                 "gif" -> placeGifWidgetAt(cellX, cellY, sx, sy, openPicker = true)
                 "clock" -> placeClockWidgetAt(cellX, cellY, sx, sy)
                 "modular" -> placeModularWidgetAt(cellX, cellY, sx, sy, openEditor = true)
-                "drawer" -> placeDrawerShortcutAt(cellX, cellY)
+                "drawer" -> {
+                    FileLogger.log("DrawerPlace", "endDrag → desktop cell=$cellX,$cellY")
+                    placeDrawerShortcutAt(cellX, cellY)
+                    FileLogger.log("DrawerPlace", "endDrag desktop place returned")
+                }
                 "assembly" -> {
                     val asm = asmId?.let { AssembledModuleStore.get(this, it) }
                     if (asm != null) {
@@ -4428,6 +4764,9 @@ class HomeActivity : AppCompatActivity() {
     }
 
     private fun cleanupDrag() {
+        FileLogger.log("DrawerPlace", "cleanupDrag begin wasApp=${draggingApp?.packageName} item=${draggingHomeItem?.id}")
+        // Always drop the settings placement overlay after any drag ends
+        try { dismissDrawerPlacementOverlaySafely() } catch (_: Exception) {}
         try { cancelEdgePageFlip() } catch (_: Exception) {}
         try {
             folderDragCatcher?.let { c ->
@@ -6000,22 +6339,43 @@ class HomeActivity : AppCompatActivity() {
     }
 
     private fun placeDrawerShortcutAt(cellX: Int, cellY: Int) {
-        val item = HomeItem(
-            id = "drawer_" + System.currentTimeMillis().toString(36),
-            packageName = "com.romaster.launcher.drawer",
-            activityName = "DrawerShortcut",
-            label = "Cajón",
-            screen = currentPage,
-            cellX = cellX,
-            cellY = cellY,
-            spanX = 1,
-            spanY = 1,
-            isDrawerShortcut = true
-        )
-        homeItems.add(item)
-        saveAllItems()
-        renderDesktop()
-        Toast.makeText(this, "Ícono del cajón agregado", Toast.LENGTH_SHORT).show()
+        FileLogger.log("DrawerPlace", "placeDrawerShortcutAt($cellX,$cellY) page=$currentPage cw=$cellWidth ch=$cellHeight")
+        try {
+            if (cellWidth <= 1f || cellHeight <= 1f) {
+                try { calculateMetrics(force = false) } catch (_: Exception) {}
+            }
+            val item = HomeItem(
+                id = "drawer_" + System.currentTimeMillis().toString(36),
+                packageName = "com.romaster.launcher.drawer",
+                activityName = "DrawerShortcut",
+                label = "Cajón",
+                screen = currentPage,
+                cellX = cellX.coerceAtLeast(0),
+                cellY = cellY.coerceAtLeast(0),
+                spanX = 1,
+                spanY = 1,
+                isDrawerShortcut = true
+            )
+            homeItems.add(item)
+            try { saveAllItems() } catch (_: Exception) {}
+            try { clearPageLayerCache() } catch (_: Exception) {}
+            desktopNeedsFullRender = false
+            try { renderDesktop() } catch (e: Exception) {
+                try { FileLogger.e("DrawerPlace", "renderDesktop after place", e) } catch (_: Exception) {}
+                desktopNeedsFullRender = true
+                try { renderDesktop() } catch (_: Exception) {}
+            }
+            try {
+                Toast.makeText(this, "Ícono del cajón agregado", Toast.LENGTH_SHORT).show()
+            } catch (_: Exception) {}
+            try { dismissDrawerPlacementOverlaySafely() } catch (_: Exception) {}
+        } catch (e: Exception) {
+            try { FileLogger.e("DrawerPlace", "placeDrawerShortcutAt failed", e) } catch (_: Exception) {}
+            try { dismissDrawerPlacementOverlaySafely() } catch (_: Exception) {}
+            try {
+                Toast.makeText(this, "No se pudo colocar el ícono del cajón", Toast.LENGTH_SHORT).show()
+            } catch (_: Exception) {}
+        }
     }
 
     private fun placeDrawerShortcutOnDock(insertAt: Int) {
@@ -6039,10 +6399,12 @@ class HomeActivity : AppCompatActivity() {
         dockPageIndex = (idx / DOCK_SLOTS).coerceAtLeast(0)
         renderDock()
         Toast.makeText(this, "Ícono del cajón agregado al dock", Toast.LENGTH_SHORT).show()
+        try { dismissDrawerPlacementOverlaySafely() } catch (_: Exception) {}
     }
 
     /** Desktop visual for the placeable App Drawer shortcut (1×1). */
     private fun createDrawerShortcutView(item: HomeItem, forDock: Boolean): View {
+        FileLogger.log("DrawerPlace", "createDrawerShortcutView id=${item.id} dock=$forDock path=${item.drawerIconPath}")
         val density = resources.displayMetrics.density
         val iconSize = if (desktopIconPx > 0) desktopIconPx else (56 * density).toInt()
         val labelHeight = (28 * density).toInt()
@@ -6133,7 +6495,21 @@ class HomeActivity : AppCompatActivity() {
                 MotionEvent.ACTION_UP -> {
                     view.handler?.removeCallbacks(longPressRunnable)
                     if (!moved && !longPressArmed) {
-                        runIconClickAnim(image, modeOverride = item.drawerClickAnim.ifBlank { null }) { openDrawerAnimated() }
+                        FileLogger.log("DrawerPlace", "desktop drawer icon TAP → openDrawer")
+                        try {
+                            runIconClickAnim(image, modeOverride = item.drawerClickAnim.ifBlank { null }) {
+                                try {
+                                    openDrawerAnimated()
+                                } catch (e: Exception) {
+                                    FileLogger.e("DrawerPlace", "openDrawerAnimated failed", e)
+                                }
+                            }
+                        } catch (e: Exception) {
+                            FileLogger.e("DrawerPlace", "runIconClickAnim failed", e)
+                            try { openDrawerAnimated() } catch (e2: Exception) {
+                                FileLogger.e("DrawerPlace", "openDrawer fallback failed", e2)
+                            }
+                        }
                     }
                     if (!(longPressArmed && draggingApp == null) && !dragStarted) {
                         iconLongPressActive = false
@@ -7057,7 +7433,11 @@ class HomeActivity : AppCompatActivity() {
         spanY: Int,
         event: MotionEvent
     ) {
-        if (draggingApp != null) return
+        FileLogger.log("DrawerPlace", "startCustomWidgetDrag type=$type span=${spanX}x${spanY}")
+        if (draggingApp != null) {
+            FileLogger.w("DrawerPlace", "startCustom aborted — already dragging ${draggingApp?.packageName}")
+            return
+        }
         calculateMetrics()
         dismissWidgetSheet()
         exitOverviewMode()
@@ -9721,6 +10101,8 @@ class HomeActivity : AppCompatActivity() {
 
     private fun pulseModularTicks(secondsOnly: Boolean) {
         if (modularTickTargets.isEmpty()) return
+        // Skip during page swipe — saves main-thread work mid-gesture
+        if (pageSwipeActive || dualTransitionActive) return
         for (t in modularTickTargets) {
             if (!t.host.isAttachedToWindow) continue
             if (secondsOnly && !t.needsSeconds) continue
@@ -13373,12 +13755,14 @@ class HomeActivity : AppCompatActivity() {
     private fun resumeAllVisibleFormulaTriggers() {
         if (!::binding.isInitialized) return
         if (lifecycle.currentState != androidx.lifecycle.Lifecycle.State.RESUMED) return
+        // Only current page — off-page reactions stay idle until user navigates there
+        val page = currentPage
         val targets = homeItems.filter {
-            (it.isGifWidget || it.isClockWidget || it.isModularWidget || it.isAssembledWidget) &&
+            it.screen == page && !it.isDock &&
+                (it.isGifWidget || it.isClockWidget || it.isModularWidget || it.isAssembledWidget) &&
                 it.reactionsJson.isNotBlank()
         }
         if (targets.isEmpty()) return
-        // Ensure media + formula watch are alive after unlock
         try {
             com.romaster.launcher.data.MediaNowPlayingStore.ensureStarted(this)
             ensureFormulaTriggerWatch()
@@ -13389,6 +13773,65 @@ class HomeActivity : AppCompatActivity() {
                 resumeFormulaTriggersForView(item, view)
             } catch (_: Exception) {}
         }
+    }
+
+    /** Pause reaction animators + GIF loops under [root] (page swipe / dual transition). */
+    private fun pauseHeavyEffectsUnder(root: android.view.ViewGroup?) {
+        if (root == null) return
+        fun walk(v: android.view.View) {
+            try { reactionEngine.cancelAnimsOn(v) } catch (_: Exception) {}
+            try { v.animate().cancel() } catch (_: Exception) {}
+            // Animated GIF / WebP
+            try {
+                val bg = v.background
+                if (android.os.Build.VERSION.SDK_INT >= 28 && bg is AnimatedImageDrawable) {
+                    if (bg.isRunning) bg.stop()
+                }
+            } catch (_: Exception) {}
+            try {
+                if (v is android.widget.ImageView) {
+                    val d = v.drawable
+                    if (android.os.Build.VERSION.SDK_INT >= 28 && d is AnimatedImageDrawable) {
+                        if (d.isRunning) d.stop()
+                    }
+                }
+            } catch (_: Exception) {}
+            if (v is android.view.ViewGroup) {
+                for (i in 0 until v.childCount) {
+                    val ch = v.getChildAt(i)
+                    if (ch != null) walk(ch)
+                }
+            }
+        }
+        walk(root)
+    }
+
+    /** Resume GIFs under current desktop container after page settle. */
+    private fun resumeGifsUnder(root: android.view.ViewGroup?) {
+        if (root == null) return
+        fun walk(v: android.view.View) {
+            try {
+                val bg = v.background
+                if (android.os.Build.VERSION.SDK_INT >= 28 && bg is AnimatedImageDrawable) {
+                    if (!bg.isRunning) bg.start()
+                }
+            } catch (_: Exception) {}
+            try {
+                if (v is android.widget.ImageView) {
+                    val d = v.drawable
+                    if (android.os.Build.VERSION.SDK_INT >= 28 && d is AnimatedImageDrawable) {
+                        if (!d.isRunning) d.start()
+                    }
+                }
+            } catch (_: Exception) {}
+            if (v is android.view.ViewGroup) {
+                for (i in 0 until v.childCount) {
+                    val ch = v.getChildAt(i)
+                    if (ch != null) walk(ch)
+                }
+            }
+        }
+        walk(root)
     }
 
     /**
@@ -14710,8 +15153,8 @@ class HomeActivity : AppCompatActivity() {
                 "Otra forma de acceder al cajón es deslizar hacia arriba desde el escritorio."
             )
             .setPositiveButton("ELIMINA Y HABILITA DESLIZAR PARA ABRIR") { _, _ ->
-                homeItems.removeAll { it.id == item.id || it.isDrawerShortcut }
-                dockItems.removeAll { it.id == item.id || it.isDrawerShortcut }
+                homeItems.removeAll { it.id == item.id }
+                dockItems.removeAll { it.id == item.id }
                 dockItems.forEachIndexed { idx, hi -> hi.cellX = idx }
                 prefs.drawerOpenMode = "swipe"
                 saveAllItems()
@@ -16507,6 +16950,111 @@ class HomeActivity : AppCompatActivity() {
         })
     }
 
+
+    /**
+     * Permanently drop shortcuts for [packages] from desktop, dock and folders.
+     * Called on confirmed uninstall so a reinstall does not resurrect old home icons.
+     */
+    private fun purgePackagesFromLayout(packages: Set<String>) {
+        if (packages.isEmpty() || !::binding.isInitialized) return
+        // Never treat launcher-internal synthetic ids as uninstallable packages
+        val pkgs = packages.filter {
+            it.isNotBlank() &&
+                !it.startsWith("com.romaster.launcher.") &&
+                it != "com.romaster.launcher"
+        }.toSet()
+        if (pkgs.isEmpty()) return
+        val goneIds = mutableSetOf<String>()
+
+        // Desktop app icons (never drawer shortcuts / internal synthetic packages)
+        homeItems.filter {
+            !it.isAnyWidget && !it.isFolder && !it.isDrawerShortcut &&
+                it.packageName in pkgs
+        }.forEach { goneIds.add(it.id) }
+        homeItems.removeAll { it.id in goneIds }
+
+        // Folder members on desktop
+        for (folder in homeItems.filter { it.isFolder }.toList()) {
+            val before = folder.folderMembers.size
+            folder.folderMembers.removeAll { it.packageName in pkgs }
+            if (folder.folderMembers.size != before) {
+                goneIds.add(folder.id) // force icon redraw path via remove+optional recreate
+            }
+        }
+        try { pruneAllFolders() } catch (_: Exception) {}
+        // After prune, folder may be gone or replaced — collect ids no longer present handled below
+
+        // Dock (keep drawer shortcuts)
+        val dockGone = mutableSetOf<String>()
+        dockItems.filter {
+            !it.isFolder && !it.isDrawerShortcut && it.packageName in pkgs
+        }.forEach { dockGone.add(it.id) }
+        dockItems.removeAll { it.id in dockGone }
+        for (folder in dockItems.filter { it.isFolder }.toList()) {
+            folder.folderMembers.removeAll { it.packageName in pkgs }
+        }
+        dockItems.removeAll { it.isFolder && it.folderMembers.isEmpty() }
+
+        // Views on current page
+        try {
+            val container = binding.desktopContainer
+            val validIds = homeItems.filter { it.screen == currentPage && !it.isDock }.map { it.id }.toHashSet()
+            for (i in container.childCount - 1 downTo 0) {
+                val c = container.getChildAt(i) ?: continue
+                if (c === dropOverlay) continue
+                val id = c.tag as? String ?: continue
+                if (id !in validIds) {
+                    // Keep widgets still in homeItems; only strip missing shortcuts/folders
+                    val still = homeItems.any { it.id == id }
+                    if (!still) {
+                        try { container.removeViewAt(i) } catch (_: Exception) {}
+                    }
+                }
+            }
+            // Redraw folders that lost members but still exist
+            for (folder in homeItems.filter {
+                it.isFolder && it.screen == currentPage && it.id in goneIds
+            }) {
+                // remove old folder view if still there, recreate
+                for (i in container.childCount - 1 downTo 0) {
+                    val c = container.getChildAt(i) ?: continue
+                    if (c.tag == folder.id) {
+                        try { container.removeViewAt(i) } catch (_: Exception) {}
+                    }
+                }
+                try {
+                    val fv = createFolderIconView(folder)
+                    positionIcon(fv, folder.cellX, folder.cellY)
+                    container.addView(fv)
+                } catch (_: Exception) {}
+            }
+        } catch (_: Exception) {}
+
+        try { clearPageLayerCache() } catch (_: Exception) {}
+        try { saveAllItems() } catch (_: Exception) {}
+        try { renderDock() } catch (_: Exception) {}
+    }
+
+    /** Apply drawer list + desktop purge/refresh after a single-package delta. */
+    private fun onPackageDeltaUi(packageName: String, removed: Boolean) {
+        if (packageName.isBlank()) return
+        try {
+            allApps = appRepo.getCachedApps()
+            rebuildAppIndex()
+            if (::drawerAdapter.isInitialized) {
+                try { submitDrawerApps(allApps) } catch (_: Exception) {}
+            }
+        } catch (_: Exception) {}
+        if (removed) {
+            try { purgePackagesFromLayout(setOf(packageName)) } catch (_: Exception) {}
+            try { appRepo.consumeRemovedPackages() } catch (_: Exception) {}
+        } else {
+            // Install/update: drawer only — never re-pin to desktop
+            try { refreshIconsForPackages(setOf(packageName)) } catch (_: Exception) {}
+        }
+        try { clearPageLayerCache() } catch (_: Exception) {}
+    }
+
     private fun uninstallApp(app: AppInfo) {
         startActivity(Intent(Intent.ACTION_DELETE).apply {
             data = android.net.Uri.parse("package:${app.packageName}")
@@ -16880,6 +17428,7 @@ class HomeActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        try { appRepo.setPackageUiListener(null) } catch (_: Exception) {}
         try { ReactionGlobalsStore.removeListener(globalBoolListener) } catch (_: Exception) {}
         stopFormulaTriggerWatch()
         super.onPause()
@@ -16890,19 +17439,40 @@ class HomeActivity : AppCompatActivity() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        // Application already trims IconCache; here free transition GPU layers if hidden.
-        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
-            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
-        ) {
+        // Free GPU transition layers whenever UI is hidden or process is backgrounded.
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
             try {
                 if (!dualTransitionActive) {
                     clearDualLayers(keepIncoming = false)
+                }
+            } catch (_: Exception) {}
+            try { clearPageLayerCache() } catch (_: Exception) {}
+        }
+        // Harder trim: pause off-page heavy work and drop non-essential caches
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE ||
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+        ) {
+            try {
+                if (::binding.isInitialized) pauseHeavyEffectsUnder(binding.desktopContainer)
+            } catch (_: Exception) {}
+            try {
+                // Allow GC of detached bitmaps / page snapshots
+                if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE) {
+                    clearPageLayerCache()
                 }
             } catch (_: Exception) {}
         }
     }
 
     override fun onResume() {
+        // Live package deltas while Home is visible (uninstall → purge layout immediately)
+        try {
+            appRepo.setPackageUiListener { pkg, removed ->
+                try {
+                    runOnUiThread { onPackageDeltaUi(pkg, removed) }
+                } catch (_: Exception) {}
+            }
+        } catch (_: Exception) {}
         // Package install/uninstall: apply cached list (already updated incrementally
         // by AppRepository). Only full-force scan if list is empty; never wipe the
         // whole desktop for a single package change.
@@ -16911,6 +17481,7 @@ class HomeActivity : AppCompatActivity() {
                 lifecycleScope.launch {
                     try {
                         val dirty = try { appRepo.consumeDirtyPackages() } catch (_: Exception) { emptySet() }
+                        val removed = try { appRepo.consumeRemovedPackages() } catch (_: Exception) { emptySet() }
                         val apps = withContext(Dispatchers.IO) {
                             val cached = appRepo.getCachedApps()
                             if (cached.isNotEmpty()) cached
@@ -16919,21 +17490,25 @@ class HomeActivity : AppCompatActivity() {
                         allApps = apps
                         rebuildAppIndex()
                         if (::drawerAdapter.isInitialized) submitDrawerApps(apps)
-                        // Desktop only if a known dirty package is visible — never full
-                        // rebuild just because the drawer list changed (wallpaper resume).
-                        val needsDesktop = dirty.isNotEmpty() && (
+                        // Uninstall: drop every layout reference so reinstall does not resurrect icons
+                        if (removed.isNotEmpty()) {
+                            try { purgePackagesFromLayout(removed) } catch (_: Exception) {}
+                        }
+                        val updateOnly = dirty - removed
+                        val needsDesktop = updateOnly.isNotEmpty() && (
                             homeItems.any { hi ->
                                 !hi.isDock && (
-                                    hi.packageName in dirty ||
-                                        (hi.isFolder && hi.folderMembers.any { it.packageName in dirty })
+                                    hi.packageName in updateOnly ||
+                                        (hi.isFolder && hi.folderMembers.any { it.packageName in updateOnly })
                                     )
-                            } || dockItems.any { it.packageName in dirty }
+                            } || dockItems.any { it.packageName in updateOnly }
                         )
                         if (needsDesktop) {
-                            // Light: keep host views; only icons for dirty packages need redraw
-                            // Full removeAllViews was reloading weather/stack after wallpaper.
-                            renderDesktop()
-                            renderDock()
+                            try { refreshIconsForPackages(updateOnly) } catch (_: Exception) {
+                                desktopNeedsFullRender = false
+                                renderDesktop()
+                                renderDock()
+                            }
                         }
                     } catch (_: Exception) {}
                 }
@@ -17022,6 +17597,7 @@ class HomeActivity : AppCompatActivity() {
                 homeItems.isNotEmpty()
         if (warmUi && !layoutReload && !drawerReload) {
             FileLogger.log("Lifecycle", "onResume soft — keep live UI (no reload)")
+            try { binding.homeRoot.post { schedulePagePrefetch() } } catch (_: Exception) {}
             // After wallpaper/overview the snapshot may be taller than the real dock gap
             binding.homeRoot.post {
                 try { correctGridIfSnapshotTooTall() } catch (_: Exception) {}

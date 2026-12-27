@@ -58,6 +58,18 @@ class AppRepository(private val context: Context) {
     @Volatile private var needsRefresh = false
     /** Packages that changed since last drawer/UI consume — incremental, not full rescan. */
     private val dirtyPackages = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /** Packages fully uninstalled (not update/replace) since last consume. */
+    private val removedPackages = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /** Optional main-thread callback so Home can purge layout without waiting for onResume. */
+    @Volatile private var packageUiListener: PackageUiListener? = null
+
+    fun interface PackageUiListener {
+        fun onPackageDelta(packageName: String, removed: Boolean)
+    }
+
+    fun setPackageUiListener(listener: PackageUiListener?) {
+        packageUiListener = listener
+    }
 
     private val packageReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -125,6 +137,12 @@ class AppRepository(private val context: Context) {
     fun consumeDirtyPackages(): Set<String> {
         val out = dirtyPackages.toSet()
         dirtyPackages.clear()
+        return out
+    }
+
+    fun consumeRemovedPackages(): Set<String> {
+        val out = removedPackages.toSet()
+        removedPackages.clear()
         return out
     }
 
@@ -203,10 +221,24 @@ class AppRepository(private val context: Context) {
             current.sortBy { it.label.lowercase() }
             _apps.value = current
         }
+        val removed = action == Intent.ACTION_PACKAGE_REMOVED
+        if (removed) {
+            removedPackages.add(packageName)
+        }
         needsRefresh = true
         try {
             com.romaster.launcher.ui.WidgetPickerSheet.invalidateProviderCache()
         } catch (_: Exception) {}
+        val listener = packageUiListener
+        if (listener != null) {
+            try {
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    try {
+                        listener.onPackageDelta(packageName, removed)
+                    } catch (_: Exception) {}
+                }
+            } catch (_: Exception) {}
+        }
     }
 
     fun consumeNeedsRefresh(): Boolean {
