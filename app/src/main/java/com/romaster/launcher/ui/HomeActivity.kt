@@ -1356,6 +1356,7 @@ class HomeActivity : AppCompatActivity() {
                 item.isGifWidget -> {
                     if (!includeHeavyWidgets) continue
                     if (!item.freePlacement && clampItemToGrid(item)) needSaveClamp = true
+                    val salvagedGif = salvage.containsKey(item.id)
                     val gv = salvage.remove(item.id) ?: createGifWidgetView(item) ?: continue
                     val gw: Int
                     val gh: Int
@@ -1372,6 +1373,12 @@ class HomeActivity : AppCompatActivity() {
                     positionWidget(gv, item)
                     container.addView(gv)
                     positionWidget(gv, item)
+                    // Salvaged views skip createGifWidgetView's resume — re-fire sustained formula effects
+                    if (salvagedGif && item.reactionsJson.isNotBlank()) {
+                        gv.post {
+                            try { resumeFormulaTriggersForView(item, gv) } catch (_: Exception) {}
+                        }
+                    }
                 }
                 item.isClockWidget -> {
                     if (!includeHeavyWidgets) continue
@@ -1410,6 +1417,7 @@ class HomeActivity : AppCompatActivity() {
                 item.isAssembledWidget -> {
                     if (!includeHeavyWidgets) continue
                     if (!item.freePlacement && clampItemToGrid(item)) needSaveClamp = true
+                    val salvagedAsm = salvage.containsKey(item.id)
                     val av = salvage.remove(item.id) ?: createAssembledWidgetView(item) ?: continue
                     val rect = if (item.freePlacement) {
                         val fb = gridRect(item.cellX, item.cellY, item.spanX.coerceAtLeast(1), item.spanY.coerceAtLeast(1))
@@ -1423,6 +1431,11 @@ class HomeActivity : AppCompatActivity() {
                     positionWidget(av, item)
                     container.addView(av)
                     positionWidget(av, item)
+                    if (salvagedAsm && item.reactionsJson.isNotBlank()) {
+                        av.post {
+                            try { resumeFormulaTriggersForView(item, av) } catch (_: Exception) {}
+                        }
+                    }
                 }
                 item.isWidget -> {
                     if (!includeHeavyWidgets) continue
@@ -1990,6 +2003,9 @@ class HomeActivity : AppCompatActivity() {
                     FrameLayout.LayoutParams.MATCH_PARENT
                 )
             }
+            // Rebuild assembly preview.png from member geometry so older broken
+            // composites (tiny frame, full-bleed cover) self-heal without re-assemble.
+            try { refreshAssemblyPreviewsOnDisk() } catch (_: Exception) {}
             val picker = WidgetPickerSheet(
                 this,
                 columns,
@@ -2477,6 +2493,11 @@ class HomeActivity : AppCompatActivity() {
                 applyDrawerOpenVisual(h)
                 applyDrawerButtonVisibility()
                 forceUnlockDesktopTouches()
+                try {
+                    binding.homeRoot.post {
+                        try { resumeVisiblePageEffects(prefetch = false) } catch (_: Exception) {}
+                    }
+                } catch (_: Exception) {}
                 onClosed?.invoke()
             }
             .start()
@@ -4058,32 +4079,39 @@ class HomeActivity : AppCompatActivity() {
             .withEndAction {
                 currentPage = target
                 applyWallpaperOffset()
-                // Keep drag state; re-render icons + folders for the new page (shadow stays)
                 val overlay = dropOverlay
-                val toRemove = mutableListOf<View>()
-                for (i in 0 until container.childCount) {
-                    val c = container.getChildAt(i)
-                    if (c !== overlay) toRemove.add(c)
+                val freeDrag = draggingWidgetView
+                // Detach free-drag view so page rebuild does not destroy it
+                if (freeDrag != null) {
+                    try { (freeDrag.parent as? ViewGroup)?.removeView(freeDrag) } catch (_: Exception) {}
                 }
-                toRemove.forEach { container.removeView(it) }
-                val pageItems = homeItems.filter { it.screen == currentPage && !it.isDock }
-                for (item in pageItems) {
-                    if (draggingHomeItem?.id == item.id) continue
-                    if (item.isFolder) {
-                        val iconView = createFolderIconView(item)
-                        positionIcon(iconView, item.cellX, item.cellY)
-                        container.addView(iconView)
-                    } else {
-                        val app = allApps.find {
-                            it.packageName == item.packageName && it.activityName == item.activityName
-                        } ?: continue
-                        val iconView = createDesktopIconView(app, item)
-                        positionIcon(iconView, item.cellX, item.cellY)
-                        container.addView(iconView)
+                // Full page: icons + folders + widgets (gif/modular/assembled/stack/system)
+                desktopNeedsFullRender = true
+                renderDesktop(includeHeavyWidgets = true)
+                if (freeDrag != null) {
+                    try {
+                        freeDrag.visibility = View.VISIBLE
+                        if (freeDrag.parent == null) container.addView(freeDrag)
+                        container.bringChildToFront(freeDrag)
+                    } catch (_: Exception) {}
+                }
+                if (overlay != null) {
+                    try {
+                        if (overlay.parent == null) container.addView(overlay)
+                        container.bringChildToFront(overlay)
+                        overlay.visibility = View.VISIBLE
+                    } catch (_: Exception) {}
+                }
+                // Hide static copy of the item being dragged (grid mode)
+                draggingHomeItem?.id?.let { id ->
+                    for (i in 0 until container.childCount) {
+                        val c = container.getChildAt(i) ?: continue
+                        if (c === freeDrag || c === overlay) continue
+                        if (c.tag == id) {
+                            c.visibility = View.INVISIBLE
+                        }
                     }
                 }
-                if (overlay != null) container.bringChildToFront(overlay)
-
                 container.translationX = -outX
                 container.animate()
                     .translationX(0f)
@@ -6758,7 +6786,7 @@ class HomeActivity : AppCompatActivity() {
                 scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
                 setPadding((6 * density).toInt(), (6 * density).toInt(), (6 * density).toInt(), (6 * density).toInt())
             }
-            // Capture a small preview of the live view
+            // Capture a small preview of the live view (includes formula cover art)
             findDesktopItemView(item.id)?.let { v ->
                 try {
                     if (v.width > 0 && v.height > 0) {
@@ -6769,6 +6797,29 @@ class HomeActivity : AppCompatActivity() {
                         val c = android.graphics.Canvas(bmp)
                         v.draw(c)
                         thumb.setImageBitmap(bmp)
+                    }
+                } catch (_: Exception) {}
+            }
+            if (thumb.drawable == null && item.isGifWidget) {
+                try {
+                    var p = item.gifPath
+                    if (p.isBlank() && item.gifFormula.isNotBlank()) {
+                        p = try {
+                            FormulaEngine.evaluate(item.gifFormula, this).trim()
+                        } catch (_: Exception) { "" }
+                        if (p.isBlank()) {
+                            p = try {
+                                com.romaster.launcher.data.MediaNowPlayingStore.snapshot().coverPath
+                            } catch (_: Exception) { "" }
+                        }
+                    }
+                    if (p.isNotBlank()) {
+                        val f = File(p)
+                        if (f.isFile) {
+                            thumb.setImageBitmap(android.graphics.BitmapFactory.decodeFile(p))
+                        } else if (p.startsWith("content://") || p.startsWith("file://")) {
+                            thumb.setImageURI(android.net.Uri.parse(p))
+                        }
                     }
                 } catch (_: Exception) {}
             }
@@ -6836,6 +6887,118 @@ class HomeActivity : AppCompatActivity() {
             .show()
     }
 
+
+    /**
+     * Deterministic assembly preview: each member is drawn into its relX/relY/width/height
+     * rect from its file or resolved formula ($mi(cover)$). Matches desktop layout.
+     */
+    private fun refreshAssemblyPreviewsOnDisk() {
+        for (asm in AssembledModuleStore.list(this)) {
+            try {
+                val bmp = composeAssemblyPreviewBitmap(asm.totalW, asm.totalH, asm.members)
+                val out = File(asm.previewPath)
+                out.parentFile?.mkdirs()
+                java.io.FileOutputStream(out).use { fos ->
+                    bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 95, fos)
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun composeAssemblyPreviewBitmap(
+        totalW: Int,
+        totalH: Int,
+        members: List<AssembledModuleStore.Member>
+    ): android.graphics.Bitmap {
+        val tw = totalW.coerceAtLeast(1)
+        val th = totalH.coerceAtLeast(1)
+        val bmp = android.graphics.Bitmap.createBitmap(tw, th, android.graphics.Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(bmp)
+        canvas.drawColor(android.graphics.Color.TRANSPARENT)
+        val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG or android.graphics.Paint.ANTI_ALIAS_FLAG)
+        fun decodePath(path: String): android.graphics.Bitmap? {
+            if (path.isBlank()) return null
+            return try {
+                val src = File(path)
+                if (src.isFile) {
+                    val opts = android.graphics.BitmapFactory.Options().apply {
+                        inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+                    }
+                    android.graphics.BitmapFactory.decodeFile(src.absolutePath, opts)
+                } else {
+                    // content:// or file URI
+                    val uri = android.net.Uri.parse(path)
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        android.graphics.BitmapFactory.decodeStream(input)
+                    }
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
+        // Stable order: zOrder, then original index so equal z still stacks correctly
+        members.withIndex()
+            .sortedWith(compareBy({ it.value.zOrder }, { it.index }))
+            .forEach { (_, m) ->
+                val left = m.relX
+                val top = m.relY
+                val right = m.relX + m.width.coerceAtLeast(1)
+                val bottom = m.relY + m.height.coerceAtLeast(1)
+                val dest = android.graphics.RectF(left, top, right, bottom)
+                try {
+                    if (m.kind == "gif") {
+                        var path = m.gifPath
+                        if (path.isBlank() && m.gifFormula.isNotBlank()) {
+                            path = try {
+                                FormulaEngine.evaluate(m.gifFormula, this).trim()
+                            } catch (_: Exception) { "" }
+                            if (path.isBlank()) {
+                                path = try {
+                                    com.romaster.launcher.data.MediaNowPlayingStore.snapshot().coverPath
+                                } catch (_: Exception) { "" }
+                            }
+                        }
+                        val src = decodePath(path)
+                        if (src != null) {
+                            canvas.drawBitmap(src, null, dest, paint)
+                        }
+                    } else {
+                        // Modular text: evaluate formula and draw centered in the member rect
+                        val text = try {
+                            FormulaEngine.evaluate(
+                                m.modularFormula.ifBlank { "\$df(hh:mm)\$" }, this
+                            ).trim()
+                        } catch (_: Exception) { m.modularFormula }
+                        if (text.isNotBlank()) {
+                            val tp = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                                color = m.modularColor1
+                                textAlign = android.graphics.Paint.Align.CENTER
+                                textSize = m.modularTextSizeSp * resources.displayMetrics.density
+                                try {
+                                    if (m.modularFontPath.isNotBlank()) {
+                                        typeface = android.graphics.Typeface.createFromFile(m.modularFontPath)
+                                    }
+                                } catch (_: Exception) {}
+                            }
+                            // Fit text roughly into the member box
+                            val maxW = dest.width().coerceAtLeast(1f)
+                            val maxH = dest.height().coerceAtLeast(1f)
+                            if (tp.textSize > maxH * 0.9f) tp.textSize = maxH * 0.9f
+                            var twMeasure = tp.measureText(text)
+                            if (twMeasure > maxW && twMeasure > 0f) {
+                                tp.textSize = tp.textSize * (maxW / twMeasure) * 0.95f
+                            }
+                            val fm = tp.fontMetrics
+                            val cx = dest.centerX()
+                            val cy = dest.centerY() - (fm.ascent + fm.descent) / 2f
+                            canvas.drawText(text, cx, cy, tp)
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+        return bmp
+    }
+
     private fun saveAssemblyFromItems(name: String, items: List<HomeItem>) {
         calculateMetrics()
         val origins = items.map { it to itemDesktopOrigin(it) }
@@ -6867,7 +7030,8 @@ class HomeActivity : AppCompatActivity() {
                     height = h,
                     zOrder = item.zOrder,
                     gifPath = item.gifPath,
-                    gifAspectMode = item.gifAspectMode
+                    gifAspectMode = item.gifAspectMode,
+                    gifFormula = item.gifFormula
                 )
             } else {
                 AssembledModuleStore.Member(
@@ -6891,77 +7055,9 @@ class HomeActivity : AppCompatActivity() {
             }
         }
 
-        // Composite preview in the exact relative layout (modules + GIF/PNG content)
-        val bmp = android.graphics.Bitmap.createBitmap(totalW, totalH, android.graphics.Bitmap.Config.ARGB_8888)
-        val canvas = android.graphics.Canvas(bmp)
-        canvas.drawColor(android.graphics.Color.TRANSPARENT)
-        fun decodeMemberImage(path: String): android.graphics.Bitmap? {
-            if (path.isBlank()) return null
-            val src = File(path)
-            if (!src.isFile) return null
-            return try {
-                if (path.lowercase().endsWith(".gif")) {
-                    val decoder = android.graphics.ImageDecoder.createSource(src)
-                    android.graphics.ImageDecoder.decodeBitmap(decoder) { dec, _, _ ->
-                        dec.isMutableRequired = false
-                        dec.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
-                    }
-                } else {
-                    val opts = android.graphics.BitmapFactory.Options().apply {
-                        inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
-                    }
-                    android.graphics.BitmapFactory.decodeFile(src.absolutePath, opts)
-                }
-            } catch (_: Exception) {
-                try {
-                    android.graphics.BitmapFactory.decodeFile(src.absolutePath)
-                } catch (_: Exception) {
-                    null
-                }
-            }
-        }
-        for (item in items.sortedBy { it.zOrder }) {
-            val (ox, oy) = itemDesktopOrigin(item)
-            val (iw, ih) = modularWidgetPixelSize(item)
-            try {
-                canvas.save()
-                canvas.translate(ox - minX, oy - minY)
-                // Always prefer decoding the media file for IMG/GIF so the preview is reliable
-                if (item.isGifWidget && item.gifPath.isNotBlank()) {
-                    val frame = decodeMemberImage(item.gifPath)
-                    if (frame != null) {
-                        val dest = android.graphics.Rect(0, 0, iw.coerceAtLeast(1), ih.coerceAtLeast(1))
-                        canvas.drawBitmap(frame, null, dest, null)
-                    } else {
-                        // Fall back to view draw if decode fails
-                        val v = findDesktopItemView(item.id)
-                        if (v != null && v.width > 0 && v.height > 0) {
-                            if (v.width != iw || v.height != ih) {
-                                canvas.scale(
-                                    iw.toFloat() / v.width.coerceAtLeast(1),
-                                    ih.toFloat() / v.height.coerceAtLeast(1)
-                                )
-                            }
-                            v.draw(canvas)
-                        }
-                    }
-                } else {
-                    val v = findDesktopItemView(item.id)
-                    if (v != null && v.width > 0 && v.height > 0) {
-                        if (v.width != iw || v.height != ih) {
-                            canvas.scale(
-                                iw.toFloat() / v.width.coerceAtLeast(1),
-                                ih.toFloat() / v.height.coerceAtLeast(1)
-                            )
-                        }
-                        v.draw(canvas)
-                    }
-                }
-                canvas.restore()
-            } catch (_: Exception) {
-                try { canvas.restore() } catch (_: Exception) {}
-            }
-        }
+        // Composite preview from member geometry + files/formulas (never live View.draw —
+        // that produced tiny frames / wrong cover placement in the saved preview.png).
+        val bmp = composeAssemblyPreviewBitmap(totalW, totalH, members)
 
         // Build assembly JSON for the single live widget
         val assemblyRoot = org.json.JSONObject().apply {
@@ -6989,6 +7085,7 @@ class HomeActivity : AppCompatActivity() {
                     put("modularAlign", m.modularAlign)
                     put("gifPath", m.gifPath)
                     put("gifAspectMode", m.gifAspectMode)
+                    put("gifFormula", m.gifFormula)
                 })
             }
             put("members", memArr)
@@ -7025,6 +7122,7 @@ class HomeActivity : AppCompatActivity() {
                         put("modularAlign", m.modularAlign)
                         put("gifPath", m.gifPath)
                         put("gifAspectMode", m.gifAspectMode)
+                        put("gifFormula", m.gifFormula)
                     })
                 }
             })
@@ -7115,6 +7213,7 @@ class HomeActivity : AppCompatActivity() {
                     put("modularAlign", m.modularAlign)
                     put("gifPath", m.gifPath)
                     put("gifAspectMode", m.gifAspectMode)
+                    put("gifFormula", m.gifFormula)
                 })
             }
             put("members", memArr)
@@ -7145,6 +7244,27 @@ class HomeActivity : AppCompatActivity() {
         desktopNeedsFullRender = true
         renderDesktop()
         Toast.makeText(this, "Ensamble \"${asm.name}\" colocado", Toast.LENGTH_SHORT).show()
+    }
+
+    /** Lightweight composite when RWidgets preview.png is missing or corrupt. */
+    private fun buildAssemblyPreviewFallback(
+        asm: AssembledModuleStore.Assembly,
+        outW: Int,
+        outH: Int
+    ): android.graphics.Bitmap {
+        val full = composeAssemblyPreviewBitmap(asm.totalW, asm.totalH, asm.members)
+        if (outW == full.width && outH == full.height) return full
+        val scaled = android.graphics.Bitmap.createBitmap(
+            outW.coerceAtLeast(1), outH.coerceAtLeast(1),
+            android.graphics.Bitmap.Config.ARGB_8888
+        )
+        val c = android.graphics.Canvas(scaled)
+        c.drawBitmap(
+            full, null,
+            android.graphics.RectF(0f, 0f, outW.toFloat(), outH.toFloat()),
+            android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+        )
+        return scaled
     }
 
     private fun startAssemblyDragFromPicker(
@@ -7190,28 +7310,54 @@ class HomeActivity : AppCompatActivity() {
             freeH = sh
         )
         val density = resources.displayMetrics.density
+        // Cap drag preview size so huge assemblies stay manageable under the finger
+        val maxDrag = (resources.displayMetrics.widthPixels * 0.72f).toInt().coerceAtLeast(1)
+        val scale = minOf(1f, maxDrag.toFloat() / sw, maxDrag.toFloat() / sh)
+        val dragW = (sw * scale).toInt().coerceAtLeast(1)
+        val dragH = (sh * scale).toInt().coerceAtLeast(1)
         val preview = ImageView(this).apply {
             tag = "pending_assembly_shadow"
-            layoutParams = FrameLayout.LayoutParams(sw, sh)
+            layoutParams = FrameLayout.LayoutParams(dragW, dragH)
             scaleType = ImageView.ScaleType.FIT_CENTER
-            setBackgroundColor(0xCC000000.toInt())
+            // Transparent — never a solid black box over the wallpaper
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
             elevation = 40f * density
-            alpha = 0.95f
+            alpha = 0.98f
             try {
                 val f = File(asm.previewPath)
-                if (f.exists()) {
-                    val bmp = android.graphics.BitmapFactory.decodeFile(f.absolutePath)
-                    if (bmp != null) setImageBitmap(bmp)
+                if (f.isFile && f.length() > 0L) {
+                    val opts = android.graphics.BitmapFactory.Options().apply {
+                        inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+                        // Subsample large previews for drag smoothness
+                        inJustDecodeBounds = true
+                        android.graphics.BitmapFactory.decodeFile(f.absolutePath, this)
+                        var sample = 1
+                        while (outWidth / sample > dragW * 2 && outHeight / sample > dragH * 2) {
+                            sample *= 2
+                        }
+                        inJustDecodeBounds = false
+                        inSampleSize = sample.coerceAtLeast(1)
+                    }
+                    val bmp = android.graphics.BitmapFactory.decodeFile(f.absolutePath, opts)
+                    if (bmp != null) {
+                        setImageBitmap(bmp)
+                    } else {
+                        setImageBitmap(buildAssemblyPreviewFallback(asm, dragW, dragH))
+                    }
+                } else {
+                    setImageBitmap(buildAssemblyPreviewFallback(asm, dragW, dragH))
                 }
-            } catch (_: Exception) {}
+            } catch (_: Exception) {
+                try { setImageBitmap(buildAssemblyPreviewFallback(asm, dragW, dragH)) } catch (_: Exception) {}
+            }
         }
         // Prefer free-drag path (move real view under finger)
         draggingWidgetView = preview
         dragShadow = null
         try { dropOverlay?.visibility = View.GONE } catch (_: Exception) {}
         binding.desktopContainer.addView(preview)
-        dragGrabOffsetX = sw / 2f
-        dragGrabOffsetY = sh / 2f
+        dragGrabOffsetX = dragW / 2f
+        dragGrabOffsetY = dragH / 2f
         val deskLoc = IntArray(2)
         binding.desktopContainer.getLocationOnScreen(deskLoc)
         val lp = preview.layoutParams as FrameLayout.LayoutParams
@@ -7291,6 +7437,7 @@ class HomeActivity : AppCompatActivity() {
                     modularAlign = m.optInt("modularAlign", android.view.Gravity.CENTER),
                     gifPath = detachMediaForDesktop(m.optString("gifPath", ""), "gif"),
                     gifAspectMode = m.optString("gifAspectMode", "fit"),
+                    gifFormula = m.optString("gifFormula", ""),
                     freePlacement = true,
                     freeX = absX,
                     freeY = absY,
@@ -9610,6 +9757,10 @@ class HomeActivity : AppCompatActivity() {
      * change" bug (page change rebuilds views cleanly via renderDesktop).
      */
     private fun positionWidget(view: View, item: HomeItem) {
+        // Grid-drag hides the source with INVISIBLE; salvage must not leave it invisible forever
+        if (!(draggingHomeItem?.id == item.id && dragShadow != null && item.freePlacement != true)) {
+            try { if (view.visibility != View.VISIBLE) view.visibility = View.VISIBLE } catch (_: Exception) {}
+        }
         if (cellWidth <= 1f || cellHeight <= 1f) return
         val w: Int
         val h: Int
@@ -10723,25 +10874,101 @@ class HomeActivity : AppCompatActivity() {
             val mh = m.optInt("height", 100).toFloat()
             val z = m.optInt("zOrder", i)
             val child: View = if (kind == "gif") {
+                val aspect = m.optString("gifAspectMode", "fit")
+                val formula = m.optString("gifFormula", "").trim()
+                val path0 = m.optString("gifPath", "")
                 android.widget.ImageView(this).apply {
-                    scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
-                    val path = m.optString("gifPath", "")
-                    if (path.isNotBlank()) {
+                    scaleType = when (aspect) {
+                        "fill", "crop" -> android.widget.ImageView.ScaleType.CENTER_CROP
+                        "stretch" -> android.widget.ImageView.ScaleType.FIT_XY
+                        else -> android.widget.ImageView.ScaleType.FIT_CENTER
+                    }
+                    tag = "asm_gif"
+                    fun bindStatic(p: String): Boolean {
+                        if (p.isBlank()) return false
+                        return try {
+                            if (bindGifImageFromPathOrUri(this, p, aspect)) true
+                            else {
+                                val f = File(p)
+                                if (f.isFile) {
+                                    setImageBitmap(android.graphics.BitmapFactory.decodeFile(p))
+                                    true
+                                } else false
+                            }
+                        } catch (_: Exception) { false }
+                    }
+                    fun bindCover() {
                         try {
-                            val f = File(path)
-                            if (f.exists()) {
-                                if (path.lowercase().endsWith(".gif")) {
-                                    val src = android.graphics.ImageDecoder.createSource(f)
-                                    val drawable = android.graphics.ImageDecoder.decodeDrawable(src)
-                                    setImageDrawable(drawable)
-                                    if (drawable is android.graphics.drawable.AnimatedImageDrawable) {
-                                        drawable.start()
-                                    }
-                                } else {
-                                    setImageBitmap(android.graphics.BitmapFactory.decodeFile(path))
+                            com.romaster.launcher.data.MediaNowPlayingStore.ensureStarted(this@HomeActivity)
+                        } catch (_: Exception) {}
+                        var resolved = try {
+                            FormulaEngine.evaluate(formula, this@HomeActivity).trim()
+                        } catch (_: Exception) { "" }
+                        if (resolved.isBlank()) {
+                            try {
+                                resolved = com.romaster.launcher.data.MediaNowPlayingStore.snapshot().coverPath
+                            } catch (_: Exception) {}
+                        }
+                        if (resolved.isNotBlank() && bindStatic(resolved)) return
+                        try {
+                            setImageResource(R.drawable.ic_cover_art_default)
+                        } catch (_: Exception) {
+                            setImageDrawable(null)
+                        }
+                    }
+                    if (formula.isNotBlank()) {
+                        bindCover()
+                        var lastKey = ""
+                        val mediaListener = {
+                            if (isAttachedToWindow && formula.isNotBlank()) {
+                                val snap = try {
+                                    com.romaster.launcher.data.MediaNowPlayingStore.snapshot()
+                                } catch (_: Exception) { null }
+                                val resolved = try {
+                                    FormulaEngine.evaluate(formula, this@HomeActivity).trim()
+                                } catch (_: Exception) { "" }
+                                val key = "cover:${snap?.trackKey}|$resolved|${snap?.coverPath}"
+                                if (key != lastKey) {
+                                    lastKey = key
+                                    bindCover()
+                                }
+                                if (snap != null && snap.trackKey.isNotBlank() &&
+                                    (snap.coverPath.isBlank() || resolved.isBlank())
+                                ) {
+                                    postDelayed({
+                                        if (isAttachedToWindow) {
+                                            lastKey = ""
+                                            bindCover()
+                                        }
+                                    }, 500)
+                                    postDelayed({
+                                        if (isAttachedToWindow) {
+                                            lastKey = ""
+                                            bindCover()
+                                        }
+                                    }, 1500)
                                 }
                             }
+                        }
+                        try {
+                            com.romaster.launcher.data.MediaNowPlayingStore.addCoverListener(mediaListener)
                         } catch (_: Exception) {}
+                        addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
+                            override fun onViewAttachedToWindow(v: android.view.View) {
+                                try {
+                                    com.romaster.launcher.data.MediaNowPlayingStore.ensureStarted(this@HomeActivity)
+                                    com.romaster.launcher.data.MediaNowPlayingStore.addCoverListener(mediaListener)
+                                } catch (_: Exception) {}
+                                mediaListener()
+                            }
+                            override fun onViewDetachedFromWindow(v: android.view.View) {
+                                try {
+                                    com.romaster.launcher.data.MediaNowPlayingStore.removeCoverListener(mediaListener)
+                                } catch (_: Exception) {}
+                            }
+                        })
+                    } else if (path0.isNotBlank()) {
+                        bindStatic(path0)
                     }
                 }
             } else {
@@ -11506,22 +11733,39 @@ class HomeActivity : AppCompatActivity() {
         }
         // Live media cover: refresh only when store notifies a visual track/art change
         if (item.gifFormula.isNotBlank()) {
+            var coverRetry: Runnable? = null
             val mediaListener = {
                 val live = homeItems.find { it.id == item.id } ?: item
                 if (wrap.isAttachedToWindow && live.gifFormula.isNotBlank()) {
                     bindGifImage(live, force = false)
+                    // Art often arrives a moment after track change — retry while still empty
+                    val snap = try {
+                        com.romaster.launcher.data.MediaNowPlayingStore.snapshot()
+                    } catch (_: Exception) { null }
+                    coverRetry?.let { wrap.removeCallbacks(it) }
+                    if (snap != null && snap.trackKey.isNotBlank() && snap.coverPath.isBlank()) {
+                        val r = Runnable {
+                            if (wrap.isAttachedToWindow) {
+                                try { bindGifImage(live, force = true) } catch (_: Exception) {}
+                            }
+                        }
+                        coverRetry = r
+                        wrap.postDelayed(r, 400)
+                        wrap.postDelayed(r, 1200)
+                        wrap.postDelayed(r, 2500)
+                    }
                 }
             }
-            com.romaster.launcher.data.MediaNowPlayingStore.addListener(mediaListener)
+            com.romaster.launcher.data.MediaNowPlayingStore.addCoverListener(mediaListener)
             wrap.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
                 override fun onViewAttachedToWindow(v: View) {
                     com.romaster.launcher.data.MediaNowPlayingStore.ensureStarted(this@HomeActivity)
-                    com.romaster.launcher.data.MediaNowPlayingStore.addListener(mediaListener)
+                    com.romaster.launcher.data.MediaNowPlayingStore.addCoverListener(mediaListener)
                     lastBoundKey = "" // view reattached — allow one rebind
                     bindGifImage(homeItems.find { it.id == item.id } ?: item, force = true)
                 }
                 override fun onViewDetachedFromWindow(v: View) {
-                    com.romaster.launcher.data.MediaNowPlayingStore.removeListener(mediaListener)
+                    com.romaster.launcher.data.MediaNowPlayingStore.removeCoverListener(mediaListener)
                 }
             })
         }
@@ -11810,7 +12054,17 @@ class HomeActivity : AppCompatActivity() {
     private val formulaTriggerLast = mutableMapOf<String, Boolean>()
     private var formulaTriggerRunnable: Runnable? = null
     private val formulaTriggerHandler = Handler(Looper.getMainLooper())
-    private val formulaMediaListener: () -> Unit = { pulseFormulaTriggers() }
+    private var formulaMediaPulseQueued = false
+    private val formulaMediaListener: () -> Unit = {
+        // Coalesce media storms so Spotify/system widgets keep the main thread
+        if (!formulaMediaPulseQueued) {
+            formulaMediaPulseQueued = true
+            formulaTriggerHandler.post {
+                formulaMediaPulseQueued = false
+                try { pulseFormulaTriggers() } catch (_: Exception) {}
+            }
+        }
+    }
 
     private fun anyFormulaTriggersConfigured(): Boolean {
         return homeItems.any { item ->
@@ -11829,6 +12083,16 @@ class HomeActivity : AppCompatActivity() {
     }
 
     /** All FORMULA trigger blocks in a recipe (a recipe may have play + stop segments). */
+
+    /** True for "music is playing" gates; false for stop/pause gates like ==0. */
+    private fun isPlayGateFormula(formula: String): Boolean {
+        val s = formula.lowercase()
+        if (!s.contains("playing")) return false
+        if (s.contains("==0") || s.contains("== 0") || s.contains("!=1") || s.contains("!= 1")) return false
+        if (s.contains("if(mi(playing)==0") || s.contains("if(mi(playing) == 0")) return false
+        return true
+    }
+
     private fun formulaTriggersIn(recipe: com.romaster.launcher.data.ReactionRecipe):
         List<com.romaster.launcher.data.ReactionBlock> =
         recipe.blocks.filter {
@@ -11877,7 +12141,7 @@ class HomeActivity : AppCompatActivity() {
         }
         try {
             com.romaster.launcher.data.MediaNowPlayingStore.ensureStarted(this)
-            com.romaster.launcher.data.MediaNowPlayingStore.addListener(formulaMediaListener)
+            com.romaster.launcher.data.MediaNowPlayingStore.addPlaybackListener(formulaMediaListener)
         } catch (_: Exception) {}
         if (formulaTriggerRunnable != null) return
         // Establish baseline without firing (avoids burst on editor save / resume)
@@ -11901,7 +12165,7 @@ class HomeActivity : AppCompatActivity() {
         formulaTriggerRunnable?.let { formulaTriggerHandler.removeCallbacks(it) }
         formulaTriggerRunnable = null
         try {
-            com.romaster.launcher.data.MediaNowPlayingStore.removeListener(formulaMediaListener)
+            com.romaster.launcher.data.MediaNowPlayingStore.removePlaybackListener(formulaMediaListener)
         } catch (_: Exception) {}
     }
 
@@ -11929,15 +12193,21 @@ class HomeActivity : AppCompatActivity() {
                     }
                     val prev = formulaTriggerLast[key] ?: false
                     formulaTriggerLast[key] = now
-                    if (!prev && now) {
+                    val rising = !prev && now
+                    // Level-hold: while $mi(playing)$ stays true, restart infinite
+                    // effects if they were cancelled without a real pause.
+                    val playGateHold = now && isPlayGateFormula(tb.triggerFormula)
+                    if (rising || playGateHold) {
                         val view = findGifReactionView(item)
                         if (view != null) {
-                            fireGifReaction(
-                                item, TriggerKind.FORMULA, view,
-                                onlyRecipeId = recipe.id,
-                                onlyTriggerBlockId = tb.id
-                            )
-                        } else {
+                            if (rising || !reactionEngine.hasActiveAnims(view)) {
+                                fireGifReaction(
+                                    item, TriggerKind.FORMULA, view,
+                                    onlyRecipeId = recipe.id,
+                                    onlyTriggerBlockId = tb.id
+                                )
+                            }
+                        } else if (rising) {
                             binding.desktopContainer.post {
                                 findGifReactionView(item)?.let {
                                     fireGifReaction(
@@ -14094,6 +14364,7 @@ class HomeActivity : AppCompatActivity() {
                     clearWidgetHardwareLayers()
                     // Ensure drawer button visibility matches prefs (no layout jump mid-anim)
                     applyDrawerButtonVisibility()
+                    try { resumeVisiblePageEffects(prefetch = false) } catch (_: Exception) {}
                 }
                 .start()
 
@@ -15792,6 +16063,12 @@ class HomeActivity : AppCompatActivity() {
             folderPageIndex = 0
             folderDragInProgress = false
             folderDragCatcher = null
+            // Folder overlay may have interrupted sustained reactions; re-fire level-true formulas
+            try {
+                binding.homeRoot.post {
+                    try { resumeVisiblePageEffects(prefetch = false) } catch (_: Exception) {}
+                }
+            } catch (_: Exception) {}
         }
 
         // Zoom-out without bounce, fade scrim
@@ -16625,6 +16902,11 @@ class HomeActivity : AppCompatActivity() {
         folderPageIndex = 0
         folderDragInProgress = false
         folderDragCatcher = null
+        try {
+            binding.homeRoot.post {
+                try { resumeVisiblePageEffects(prefetch = false) } catch (_: Exception) {}
+            }
+        } catch (_: Exception) {}
         // Sweep any orphaned overlays that lost their reference
         try {
             val hr = binding.homeRoot as ViewGroup

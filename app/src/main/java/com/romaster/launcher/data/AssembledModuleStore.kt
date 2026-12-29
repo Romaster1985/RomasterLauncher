@@ -61,7 +61,9 @@ object AssembledModuleStore {
         val modularAlign: Int = android.view.Gravity.CENTER,
         // GIF fields
         val gifPath: String = "",
-        val gifAspectMode: String = "fit"
+        val gifAspectMode: String = "fit",
+        /** Live cover / URI formula e.g. $mi(cover)$ — refreshed while assembled. */
+        val gifFormula: String = ""
     )
 
     data class Assembly(
@@ -465,6 +467,7 @@ object AssembledModuleStore {
                 put("modularAlign", m.modularAlign)
                 put("gifPath", m.gifPath)
                 put("gifAspectMode", m.gifAspectMode)
+                put("gifFormula", m.gifFormula)
             })
         }
         put("members", mem)
@@ -495,7 +498,8 @@ object AssembledModuleStore {
                         modularGradientVertical = m.optBoolean("modularGradientVertical", true),
                         modularAlign = m.optInt("modularAlign", android.view.Gravity.CENTER),
                         gifPath = m.optString("gifPath", ""),
-                        gifAspectMode = m.optString("gifAspectMode", "fit")
+                        gifAspectMode = m.optString("gifAspectMode", "fit"),
+                        gifFormula = m.optString("gifFormula", "")
                     )
                 )
             }

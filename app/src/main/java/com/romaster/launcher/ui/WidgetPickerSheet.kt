@@ -677,15 +677,15 @@ class WidgetPickerSheet(
             cellHeightPx > 0 -> (cellHeightPx * 2.4f).toInt().coerceIn((110 * density).toInt(), (180 * density).toInt())
             else -> (140 * density).toInt()
         }
+        // Width follows assembly aspect so the frame is not stretched vs desktop
+        val previewW = (previewH * aspect).toInt().coerceAtLeast((80 * density).toInt())
         val preview = ImageView(context).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                previewH
-            )
-            // Show the full composite content as large as possible inside the card
+            layoutParams = LinearLayout.LayoutParams(previewW, previewH).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
             scaleType = ImageView.ScaleType.FIT_CENTER
             adjustViewBounds = true
-            setBackgroundColor(0xFF000000.toInt())
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
             try {
                 val f = java.io.File(asm.previewPath)
                 if (f.exists()) {

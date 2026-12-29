@@ -63,8 +63,26 @@ object MediaNowPlayingStore {
     @Volatile
     private var lastCoverWriteKey: String = ""
 
+    /**
+     * Single source of truth for $mi(playing)$ / formula triggers.
+     * true while the user intends playback (PLAYING + BUFFERING + skip, etc.)
+     * and for a grace period after raw pause so inter-track gaps do not kill
+     * infinite effects (hue roll) or fire Reset transform spuriously.
+     */
+    @Volatile
+    private var stickyPlaying: Boolean = false
+    private var pauseConfirmRunnable: Runnable? = null
+    private const val PAUSE_STICKY_MS = 2500L
+
+    /** Notified only when [stickyPlaying] flips (play/pause gate). */
+    private val playbackListeners = CopyOnWriteArrayList<() -> Unit>()
+    /** Notified when track / cover art identity changes (not play/pause alone). */
+    private val coverListeners = CopyOnWriteArrayList<() -> Unit>()
+    /** Legacy: both channels. Prefer [addPlaybackListener] / [addCoverListener]. */
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var playbackNotifyScheduled = false
+    private var coverNotifyScheduled = false
 
     private var appContext: Context? = null
     private var sessionManager: MediaSessionManager? = null
@@ -94,7 +112,11 @@ object MediaNowPlayingStore {
             try {
                 refreshSessions()
             } catch (_: Exception) {}
-            if (started) mainHandler.postDelayed(this, 8000L)
+            if (started) {
+                // Fast retry while a track is known but cover not cached yet
+                val delay = if (snapshot.trackKey.isNotBlank() && snapshot.coverPath.isBlank()) 1200L else 8000L
+                mainHandler.postDelayed(this, delay)
+            }
         }
     }
 
@@ -106,7 +128,30 @@ object MediaNowPlayingStore {
 
     fun removeListener(l: () -> Unit) {
         listeners.remove(l)
+        playbackListeners.remove(l)
+        coverListeners.remove(l)
     }
+
+    /** Only sticky play/pause edges — use for formula triggers / hue recipes. */
+    fun addPlaybackListener(l: () -> Unit) {
+        if (!playbackListeners.contains(l)) playbackListeners.add(l)
+    }
+
+    fun removePlaybackListener(l: () -> Unit) {
+        playbackListeners.remove(l)
+    }
+
+    /** Only track/cover changes — use for $mi(cover)$ image rebinds. */
+    fun addCoverListener(l: () -> Unit) {
+        if (!coverListeners.contains(l)) coverListeners.add(l)
+    }
+
+    fun removeCoverListener(l: () -> Unit) {
+        coverListeners.remove(l)
+    }
+
+    /** True when $mi(playing)$ should read as 1. */
+    fun isPlaybackActive(): Boolean = stickyPlaying
 
     fun ensureStarted(context: Context) {
         val app = context.applicationContext
@@ -188,17 +233,62 @@ object MediaNowPlayingStore {
      * Lightweight path for progress / play-pause. Never touches cover files.
      * Notifies listeners only when [Snapshot.playing] flips.
      */
+
+    /**
+     * Raw session states that mean "user is in an active playback session".
+     * BUFFERING / CONNECTING / SKIP* are NOT pause — treating them as pause
+     * was killing hue-roll the moment play was pressed.
+     */
+    private fun isActivePlaybackState(state: Int?): Boolean {
+        return when (state) {
+            PlaybackState.STATE_PLAYING,
+            PlaybackState.STATE_BUFFERING,
+            PlaybackState.STATE_CONNECTING,
+            PlaybackState.STATE_SKIPPING_TO_NEXT,
+            PlaybackState.STATE_SKIPPING_TO_PREVIOUS,
+            PlaybackState.STATE_FAST_FORWARDING,
+            PlaybackState.STATE_REWINDING -> true
+            else -> false
+        }
+    }
+
     private fun refreshPlaybackOnly(ctrl: MediaController?, state: PlaybackState?) {
         if (ctrl == null) return
-        val playing = state?.state == PlaybackState.STATE_PLAYING
+        val playing = isActivePlaybackState(state?.state)
         val pos = state?.position ?: snapshot.positionMs
         val prev = snapshot
         if (playing == prev.playing && pos == prev.positionMs) return
         // Update position silently (for $mi(pos)$ text formulas if any)
         snapshot = prev.copy(playing = playing, positionMs = pos)
-        // Only notify UI when play/pause changes — cover widgets don't care about pos
         if (playing != prev.playing) {
-            notifyListeners()
+            onRawPlayingChanged(playing)
+            if (playing && prev.coverPath.isBlank()) {
+                try { refreshFromController(ctrl, forceCover = true) } catch (_: Exception) {}
+            }
+        }
+    }
+
+    /** Apply sticky-playing debounce; notifies PLAYBACK listeners on gate edge only. */
+    private fun onRawPlayingChanged(playing: Boolean) {
+        if (playing) {
+            pauseConfirmRunnable?.let { mainHandler.removeCallbacks(it) }
+            pauseConfirmRunnable = null
+            val wasSticky = stickyPlaying
+            stickyPlaying = true
+            if (!wasSticky) scheduleNotifyPlayback()
+        } else {
+            // Delay sticky=false so inter-track gaps / buffering do not fire Reset
+            if (pauseConfirmRunnable != null) return
+            val r = Runnable {
+                pauseConfirmRunnable = null
+                // Re-check raw flag at deadline; still paused → close the gate
+                if (!snapshot.playing && stickyPlaying) {
+                    stickyPlaying = false
+                    scheduleNotifyPlayback()
+                }
+            }
+            pauseConfirmRunnable = r
+            mainHandler.postDelayed(r, PAUSE_STICKY_MS)
         }
     }
 
@@ -206,10 +296,11 @@ object MediaNowPlayingStore {
         val app = appContext
         if (ctrl == null || app == null) {
             val empty = Snapshot()
-            if (empty.trackKey != snapshot.trackKey || empty.coverPath != snapshot.coverPath) {
+            if (empty.trackKey != snapshot.trackKey || empty.coverPath != snapshot.coverPath || snapshot.playing || stickyPlaying) {
                 lastCoverWriteKey = ""
                 snapshot = empty
-                notifyListeners()
+                onRawPlayingChanged(false)
+                scheduleNotifyCover()
             }
             return
         }
@@ -222,7 +313,7 @@ object MediaNowPlayingStore {
             }
         val album = meta?.getString(MediaMetadata.METADATA_KEY_ALBUM)?.trim().orEmpty()
         val pkg = ctrl.packageName.orEmpty()
-        val playing = state?.state == PlaybackState.STATE_PLAYING
+        val playing = isActivePlaybackState(state?.state)
         val pos = state?.position ?: 0L
         val dur = meta?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
 
@@ -253,16 +344,22 @@ object MediaNowPlayingStore {
             trackKey = trackKey
         )
 
-        // Notify only when something visible to widgets changes (not position)
-        val visualChanged =
+        // Cover/title identity (never position). Play/pause is a separate channel.
+        val coverChanged =
             trackChanged ||
                 next.coverPath != prev.coverPath ||
-                next.playing != prev.playing ||
                 next.title != prev.title ||
                 next.artist != prev.artist
         snapshot = next
-        if (visualChanged) {
-            notifyListeners()
+        if (next.playing != prev.playing) {
+            onRawPlayingChanged(next.playing)
+        } else if (next.playing) {
+            stickyPlaying = true
+            pauseConfirmRunnable?.let { mainHandler.removeCallbacks(it) }
+            pauseConfirmRunnable = null
+        }
+        if (coverChanged) {
+            scheduleNotifyCover()
         }
     }
 
@@ -328,12 +425,30 @@ object MediaNowPlayingStore {
         return ""
     }
 
-    private fun notifyListeners() {
+    private fun scheduleNotifyPlayback() {
+        if (playbackNotifyScheduled) return
+        playbackNotifyScheduled = true
         mainHandler.post {
+            playbackNotifyScheduled = false
+            for (l in playbackListeners) {
+                try { l() } catch (_: Exception) {}
+            }
             for (l in listeners) {
-                try {
-                    l()
-                } catch (_: Exception) {}
+                try { l() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun scheduleNotifyCover() {
+        if (coverNotifyScheduled) return
+        coverNotifyScheduled = true
+        mainHandler.post {
+            coverNotifyScheduled = false
+            for (l in coverListeners) {
+                try { l() } catch (_: Exception) {}
+            }
+            for (l in listeners) {
+                try { l() } catch (_: Exception) {}
             }
         }
     }
@@ -346,7 +461,7 @@ object MediaNowPlayingStore {
             "artist" -> s.artist
             "album" -> s.album
             "package", "pkg" -> s.packageName
-            "playing", "state" -> if (s.playing) "1" else "0"
+            "playing", "state" -> if (stickyPlaying) "1" else "0"
             "cover", "albumart", "art" -> s.coverPath
             "pos", "position" -> s.positionMs.toString()
             "dur", "duration" -> s.durationMs.toString()

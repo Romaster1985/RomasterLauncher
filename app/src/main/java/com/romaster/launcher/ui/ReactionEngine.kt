@@ -74,6 +74,13 @@ class ReactionEngine {
         }
     }
 
+    fun hasActiveAnims(target: View): Boolean {
+        val key = System.identityHashCode(target)
+        synchronized(activeAnims) {
+            return !activeAnims[key].isNullOrEmpty()
+        }
+    }
+
     /** Stop all reaction animators on [target] (hue roll, scale, etc.). */
     fun cancelAnimsOn(target: View) {
         val key = System.identityHashCode(target)
@@ -412,7 +419,10 @@ class ReactionEngine {
                         target.scaleY = 1f
                     }
                     if ("alpha" in propsToReset) target.alpha = 1f
-                    if ("hue" in propsToReset) findImage(target)?.colorFilter = null
+                    if ("hue" in propsToReset) {
+                        try { target.setLayerType(View.LAYER_TYPE_NONE, null) } catch (_: Exception) {}
+                        findAllImages(target).forEach { try { it.colorFilter = null } catch (_: Exception) {} }
+                    }
                     safeEnd()
                     return
                 }
@@ -433,14 +443,20 @@ class ReactionEngine {
                 if ("alpha" in propsToReset) anims.add(ObjectAnimator.ofFloat(target, "alpha", 1f))
                 val needScale = "scaleX" in propsToReset || "scaleY" in propsToReset
                 if (anims.isEmpty() && !needScale) {
-                    if ("hue" in propsToReset) findImage(target)?.colorFilter = null
+                    if ("hue" in propsToReset) {
+                        try { target.setLayerType(View.LAYER_TYPE_NONE, null) } catch (_: Exception) {}
+                        findAllImages(target).forEach { try { it.colorFilter = null } catch (_: Exception) {} }
+                    }
                     safeEnd()
                     return
                 }
                 val done = java.util.concurrent.atomic.AtomicBoolean(false)
                 val finish = {
                     if (done.compareAndSet(false, true)) {
-                        if ("hue" in propsToReset) findImage(target)?.colorFilter = null
+                        if ("hue" in propsToReset) {
+                            try { target.setLayerType(View.LAYER_TYPE_NONE, null) } catch (_: Exception) {}
+                            findAllImages(target).forEach { try { it.colorFilter = null } catch (_: Exception) {} }
+                        }
                         touched.removeAll(propsToReset)
                         safeEnd()
                     }
@@ -503,12 +519,10 @@ class ReactionEngine {
     }
 
     private fun runHueRoll(target: View, b: ReactionBlock, onEnd: () -> Unit) {
-        val image = findImage(target)
-        if (image == null) {
-            onEnd()
-            return
-        }
-        // Full cycle 0→180→-180→0 ≈ 360 hue units; speed = units/s
+        // Apply hue to the WHOLE target (assembled frame+cover, modular text, etc.),
+        // not only the first ImageView child.
+        val images = findAllImages(target)
+        val layerPaint = android.graphics.Paint()
         val speed = b.actionSpeed.coerceAtLeast(1f)
         val cycleMs = (360f / speed * 1000f).toLong().coerceIn(120L, 20000L)
         val loops = b.actionLoopCount
@@ -521,26 +535,45 @@ class ReactionEngine {
         } else {
             anim.repeatCount = (loops - 1).coerceAtLeast(0)
         }
+        fun applyHue(degrees: Float) {
+            setHue(matrix, degrees)
+            val cf = ColorMatrixColorFilter(matrix)
+            layerPaint.colorFilter = cf
+            try {
+                // One hardware layer on the root tints frame + cover + modular text together
+                target.setLayerType(View.LAYER_TYPE_HARDWARE, layerPaint)
+            } catch (_: Exception) {
+                for (img in images) {
+                    try { img.colorFilter = cf } catch (_: Exception) {}
+                }
+            }
+        }
+        fun clearHue() {
+            try { target.setLayerType(View.LAYER_TYPE_NONE, null) } catch (_: Exception) {}
+            for (img in images) {
+                try { img.colorFilter = null } catch (_: Exception) {}
+            }
+        }
         anim.addUpdateListener { va ->
             val t = va.animatedFraction
             val hue = if (t <= 0.5f) t * 2f * 180f else -180f + (t - 0.5f) * 2f * 180f
-            setHue(matrix, hue)
-            image.colorFilter = ColorMatrixColorFilter(matrix)
+            applyHue(hue)
         }
         anim.addListener(object : AnimatorListenerAdapter() {
             override fun onAnimationEnd(animation: Animator) {
                 if (loops >= 0) {
-                    setHue(matrix, 0f)
-                    image.colorFilter = ColorMatrixColorFilter(matrix)
+                    clearHue()
                     onEnd()
                 }
             }
-            override fun onAnimationCancel(animation: Animator) = onEnd()
+            override fun onAnimationCancel(animation: Animator) {
+                clearHue()
+                onEnd()
+            }
         })
         trackAnim(target, anim)
         if (loops < 0) {
             anim.start()
-            // Infinite: release the stage chain so parallel/following recipes can run
             target.postDelayed({ onEnd() }, 16L)
         } else {
             anim.start()
@@ -576,6 +609,18 @@ class ReactionEngine {
             }
         }
         return null
+    }
+
+    private fun findAllImages(root: View): List<ImageView> {
+        val out = mutableListOf<ImageView>()
+        fun walk(v: View) {
+            if (v is ImageView) out.add(v)
+            if (v is android.view.ViewGroup) {
+                for (i in 0 until v.childCount) walk(v.getChildAt(i))
+            }
+        }
+        walk(root)
+        return out
     }
 
     private fun animateProp(
